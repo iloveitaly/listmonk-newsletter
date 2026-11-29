@@ -8,4 +8,5 @@
 - [ ] gpt-powered titles and summaries
 - [ ] pull github releases and add to digest with gpt summary
 - [ ] maybe add twitter content and add to update?
-- [ ] TrackLink on GitHub
+- [ ] TrackLink on GitHub links
+- [ ] `D venv ❯ http https://readwise.io/api/v3/list/\?tag\=public\&updatedAfter\=2025-12-03T11%3A20%3A15-07%3A00\&location\=archive "Authorization: Token $READWISE_API_TOKEN"`
