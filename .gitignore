@@ -1,11 +1,80 @@
-.mypy_cache
-.venv
-__pycache__
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
 
+# C extensions
+*.so
+
+# Distribution / packaging
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+pip-wheel-metadata/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Unit test / coverage reports
+htmlcov/
+.tox/
+.nox/
+.coverage
+.coverage.*
+.cache
+nosetests.xml
+coverage.xml
+*.cover
+*.py,cover
+.hypothesis/
+.pytest_cache/
+
+# Environments
+.env
 .envrc
+.venv
+env/
+venv/
+ENV/
 
+# mypy / ruff
+.mypy_cache/
+.dmypy.json
+dmypy.json
+.ruff_cache/
+
+# ai stuff
+.cursor/settings.local.json
+.claude/settings.local.json
+!/.cursor/environment.json
+
+# runtime state files
 data/processed_links.txt
 data/last_github_checked.txt
 data/last_readwise_checked.txt
 
+# local temporary files
 tmp/
+
+# START AI INSTRUCTION IGNORES
+/.claude/rules/general.md
+/.claude/rules/justfiles.md
+/.claude/rules/mise.md
+/.claude/rules/python.md
+/.cursor/rules/general.mdc
+/.cursor/rules/justfiles.mdc
+/.cursor/rules/mise.mdc
+/.cursor/rules/python.mdc
+# END AI INSTRUCTION IGNORES
