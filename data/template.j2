@@ -321,8 +321,7 @@
     }
 
     .heading-section-white h2 {
-      font-family:
-        line-height: 1;
+      line-height: 1;
       padding-bottom: 0;
     }
 
@@ -343,7 +342,7 @@
     /*BLOG*/
     .blog-entry {
       border: 1px solid red;
-      padding-bottom: 30px !important !important;
+      padding-bottom: 30px !important;
     }
 
     .text-blog .meta {
@@ -437,6 +436,7 @@
               <tr>
                 <td style="padding-bottom: 30px;">
                   <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%">
+                    <tr>
                     {% if entry.image %}
                     <td valign="middle" width="25%">
                       <a href="{{ entry.link }}@TrackLink" target="_blank"><img src="{{ entry.image }}" alt=""
@@ -458,6 +458,7 @@
                       </div>
                     </td>
                     {% endif %}
+                    </tr>
                   </table>
                 </td>
               </tr>
@@ -517,8 +518,8 @@
                         <ul>
                           <li><a href="https://mikebian.co/about@TrackLink">About</a></li>
                           <li><a href="https://x.com/mike_bianco@TrackLink">Twitter / X</a></li>
-                          <li><a href="http://github.com/iloveitaly@TrackLink">GitHub</a></li>
-                          <li><a href="http://www.linkedin.com/in/biancophilly/@TrackLink">LinkedIn</a></li>
+                          <li><a href="https://github.com/iloveitaly@TrackLink">GitHub</a></li>
+                          <li><a href="https://www.linkedin.com/in/biancophilly/@TrackLink">LinkedIn</a></li>
                         </ul>
                       </td>
                     </tr>
@@ -546,7 +547,7 @@
                     <tr>
                       <td style="text-align: right; padding-left: 5px; padding-right: 5px;">
                         <p><a href="{% raw %}{{ UnsubscribeURL }}{% endraw %}"
-                            style="color: rgba(255,255,255,.4);">Unsubcribe</a></p>
+                            style="color: rgba(255,255,255,.4);">Unsubscribe</a></p>
                       </td>
                     </tr>
                   </table>

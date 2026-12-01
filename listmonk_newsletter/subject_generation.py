@@ -1,50 +1,60 @@
-from __future__ import annotations
-
 from pathlib import Path
 
 import click
 import feedparser
 from decouple import config
+from pydantic import BaseModel
 from structlog_config import configure_logger
 
 from .summarize_github import summarize_with_gemini
 
 log = configure_logger()
 
+MAX_SUMMARY_SNIPPET_LENGTH = 160
+MAX_SUBJECT_LENGTH = 60
+TRUNCATED_SUBJECT_PREFIX_LENGTH = 57
 
-def _entry_payload(entry: feedparser.FeedParserDict) -> dict[str, str]:
+
+class SubjectEntry(BaseModel):
+    title: str
+    link: str
+    summary: str
+
+
+def build_subject_entry(entry: feedparser.FeedParserDict) -> SubjectEntry:
     title = str(entry.get("title", "")).strip()
     link = str(entry.get("link", "")).strip()
     summary = str(entry.get("summary", "") or entry.get("description", "")).strip()
 
-    return {
-        "title": title,
-        "link": link,
-        "summary": summary,
-    }
+    return SubjectEntry(title=title, link=link, summary=summary)
 
 
-def _format_entries_for_prompt(entries: list[dict[str, str]]) -> str:
-    lines = []
+def format_entries_for_prompt(entries: list[SubjectEntry]) -> str:
+    if not entries:
+        return "- No articles in this digest."
+
+    lines: list[str] = []
 
     for entry in entries:
-        title = entry.get("title", "").strip()
-        link = entry.get("link", "").strip()
-        summary = entry.get("summary", "").strip()
+        title = entry.title.strip()
+        link = entry.link.strip()
+        summary = entry.summary.strip()
 
-        snippet = summary[:160]
-        if summary and len(summary) > 160:
+        snippet = summary[:MAX_SUMMARY_SNIPPET_LENGTH]
+        if len(summary) > MAX_SUMMARY_SNIPPET_LENGTH:
             snippet = f"{snippet}..."
 
+        suffix = f": {snippet}" if snippet else ""
         if link:
-            lines.append(f"- {title} ({link})" + (f": {snippet}" if snippet else ""))
-        else:
-            lines.append(f"- {title}" + (f": {snippet}" if snippet else ""))
+            lines.append(f"- {title} ({link}){suffix}")
+            continue
 
-    return "\n".join(lines) if lines else "- No articles in this digest."
+        lines.append(f"- {title}{suffix}")
+
+    return "\n".join(lines)
 
 
-def _format_additional_context(additional_context: str | None) -> str:
+def format_additional_context(additional_context: str | None) -> str:
     if not additional_context:
         return "- No additional context provided."
 
@@ -53,20 +63,24 @@ def _format_additional_context(additional_context: str | None) -> str:
 
 def generate_subject_line(
     title: str,
-    entries: list[dict[str, str]],
+    entries: list[SubjectEntry],
     additional_context: str | None,
 ) -> str:
-    entries_block = _format_entries_for_prompt(entries)
-    context_block = _format_additional_context(additional_context)
+    """
+    Generate a concise newsletter subject line using Gemini based on entries and optional context.
+    """
+
+    entries_block = format_entries_for_prompt(entries)
+    context_block = format_additional_context(additional_context)
 
     prompt = f"""
 You are a no-nonsense marketing copywriter for a personal developer-focused technology newsletter.
 
-Write a single email subject line (max 60 characters) based on the <NewsletterContent>.
+Write a single email subject line (max {MAX_SUBJECT_LENGTH} characters) based on the <NewsletterContent>.
 
 **Priorities:**
 1. The subject MUST mention the primary Article title.
-2. If space permits (under 60 chars), append the name of the most significant software release (prioritize v1.0.0 releases or new projects).
+2. If space permits (under {MAX_SUBJECT_LENGTH} chars), append the name of the most significant software release (prioritize v1.0.0 releases or new projects).
 
 **Style Guidelines:**
 - Format: Title Case.
@@ -97,11 +111,10 @@ Additional context, notes, or commentary to consider:
     log.debug("subject generation prompt", prompt=prompt)
 
     subject = summarize_with_gemini(prompt).strip()
-
     first_line = subject.splitlines()[0].strip()
 
-    if len(first_line) > 60:
-        first_line = first_line[:57].rstrip() + "..."
+    if len(first_line) > MAX_SUBJECT_LENGTH:
+        first_line = first_line[:TRUNCATED_SUBJECT_PREFIX_LENGTH].rstrip() + "..."
 
     log.info("generated gemini subject", subject=first_line)
 
@@ -129,8 +142,7 @@ def main(
     if not feed or not feed.entries:
         raise click.ClickException("Feed returned no entries")
 
-    selected = feed.entries[:count]
-    entries = [_entry_payload(entry) for entry in selected]
+    entries = [build_subject_entry(entry) for entry in feed.entries[:count]]
 
     additional_context = None
     if context_file:

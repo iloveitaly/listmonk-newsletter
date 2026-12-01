@@ -1,29 +1,41 @@
 """
-I have this running on a orangepi in my home, and my eero has been disconnecting from the internet
-overnight. This makes sure that an intermittent internet failure doesn't cause the job not to run.
+Retries until internet connectivity returns before running the scheduled newsletter job.
+Needed on home hardware where overnight router drops would otherwise skip a scheduled run.
 """
 
-import backoff
+import socket
 
-# 8 hours, in case the internet goes down overnight
-MAX_WAIT_TIME = 60 * 60 * 8
+from tenacity import retry, retry_if_exception_type, stop_after_delay, wait_exponential
+
+# wait up to 8 hours in case the internet drops overnight
+MAX_WAIT_SECONDS = 60 * 60 * 8
+CONNECTIVITY_CHECK_HOST = "google.com"
+CONNECTIVITY_CHECK_PORT = 80
+CONNECTIVITY_TIMEOUT_SECONDS = 5.0
 
 
-@backoff.on_exception(backoff.expo, Exception, max_time=MAX_WAIT_TIME)
-def wait_for_internet_connection():
+class NoInternetConnectionError(Exception):
+    pass
+
+
+@retry(
+    wait=wait_exponential(),
+    stop=stop_after_delay(MAX_WAIT_SECONDS),
+    retry=retry_if_exception_type(NoInternetConnectionError),
+)
+def wait_for_internet_connection() -> None:
     if is_internet_connected():
         return
 
-    # raise a generic py exception to trigger a retry
-    raise Exception("no internet connection")
+    raise NoInternetConnectionError("no internet connection")
 
 
-def is_internet_connected():
-    import socket
-
+def is_internet_connected() -> bool:
     try:
-        with socket.socket(socket.AF_INET) as s:
-            s.connect(("google.com", 80))
+        with socket.create_connection(
+            (CONNECTIVITY_CHECK_HOST, CONNECTIVITY_CHECK_PORT),
+            timeout=CONNECTIVITY_TIMEOUT_SECONDS,
+        ):
             return True
-    except socket.error:
+    except OSError:
         return False

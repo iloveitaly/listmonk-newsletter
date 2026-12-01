@@ -2,24 +2,36 @@ layout uv
 
 export LISTMONK_URL="https://listmonk.app"
 export LISTMONK_USERNAME="username"
-export LISTMONK_PASSWORD = "password"
+export LISTMONK_API_TOKEN="api-token"
 
-export RSS_URL = "https://blog.com/feed"
+export RSS_URL="https://blog.com/feed"
 
 # which listmonk template to use, should be an empty template
-export LISTMONK_TEMPLATE = 4
+export LISTMONK_TEMPLATE=4
+
+# comma-separated listmonk list ids to send the campaign to (default: 1)
+export LISTMONK_LIST_IDS="1"
 
 # title to use for the campaign
 export LISTMONK_TITLE="Latest Posts from Example"
 
 # optional: when to send the campaign after it's been created
-export LISTMONK_SEND_AT = "monday 5am"
+export LISTMONK_SEND_AT="monday 5am"
+
+# optional: generate campaign subject lines with Gemini
+export LISTMONK_GEMINI_SUBJECT="false"
 
 # list of emails to send test campaigns to
 export LISTMONK_TEST_EMAILS="test@example.com,test2@example.com"
 
 # cron-style schedule for when to generate the newsletter
 export SCHEDULE="0 6 * * 1"
+
+# optional: github activity summary + gemini subject generation
+export GITHUB_TOKEN=""
+export GITHUB_USERNAME=""
+export GITHUB_SUMMARY_DAYS=30
+export GOOGLE_API_KEY=""
 
 # optional: readwise reader integration
 # get your token from https://readwise.io/access_token

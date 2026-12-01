@@ -1,4 +1,5 @@
 name: CI
+
 on:
   push:
     branches:
@@ -6,17 +7,56 @@ on:
     paths-ignore:
       - "README.md"
       - ".envrc-example"
+  pull_request: {}
 
 env:
-  # required for `gh` cli to work
-  GH_TOKEN: ${{ secrets.github_token }}
-
-# by default, permissions are read-only, read + write is required for git pushes
-permissions: write-all
+  # avoid build failures due to flaky pypi
+  PIP_DEFAULT_TIMEOUT: 60
+  PIP_RETRIES: 5
+  # required otherwise github api calls are rate limited
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
 jobs:
-  build-and-publish:
+  lint:
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # full history so `gitleaks git` in `just lint` can scan every commit
+          fetch-depth: 0
+      - uses: jdx/mise-action@v5
+        env:
+          MISE_ENV: ci
+        with:
+          bootstrap: true
+          bootstrap_args: --update --yes
+      - run: uv sync
+      - run: just lint
+
+  build:
+    needs: lint
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+        with:
+          bootstrap: true
+          bootstrap_args: --update --yes
+      - run: uv sync
+      - name: Make sure the CLI runs properly
+        run: uv run listmonk-newsletter --help
+      - run: just test
+
+  build-and-publish:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - name: Checkout code
         uses: actions/checkout@v7

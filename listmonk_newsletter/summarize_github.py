@@ -1,40 +1,115 @@
 from pathlib import Path
 
 import click
-import requests
+import funcy as f
+import httpx
 from decouple import config
 from jinja2 import Template
+from pydantic import BaseModel, Field, TypeAdapter
 from pydantic_ai import Agent
 from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.providers.google import GoogleProvider
 from structlog_config import configure_logger
-from whenever import Instant
+from whenever import SYSTEM_TZ, Instant
 
 log = configure_logger()
+
+GITHUB_API_BASE_URL = "https://api.github.com"
+GITHUB_ACCEPT_HEADER = "application/vnd.github.v3+json"
+HTTP_TIMEOUT_SECONDS = 30.0
+REPOS_PER_PAGE = 100
+DEFAULT_GEMINI_MODEL = "gemini-flash-latest"
+DEFAULT_AI_RETRIES = 10
+
+
+class GitHubOwnerPayload(BaseModel):
+    login: str
+
+
+class GitHubRepoPayload(BaseModel):
+    name: str
+    full_name: str = ""
+    html_url: str
+    description: str | None = None
+    fork: bool = False
+    created_at: str = ""
+    owner: GitHubOwnerPayload | None = None
+
+
+class GitHubReleasePayload(BaseModel):
+    tag_name: str
+    name: str | None = None
+    html_url: str
+    body: str | None = None
+    published_at: str | None = None
+
+
+class GitHubCommitItemPayload(BaseModel):
+    repository: GitHubRepoPayload | None = None
+
+
+class GitHubCommitSearchPayload(BaseModel):
+    items: list[GitHubCommitItemPayload] = Field(default_factory=list)
+
+
+class GitHubRelease(BaseModel):
+    repo: str
+    tag: str
+    date: str
+    name: str
+    repo_url: str
+    url: str
+    description: str
+    owner: str
+
+
+class GitHubRepo(BaseModel):
+    name: str
+    created_at: str
+    description: str
+    url: str
+
+
+class GitHubActivity(BaseModel):
+    releases: list[GitHubRelease] = Field(default_factory=list)
+    new_repos: list[GitHubRepo] = Field(default_factory=list)
+
+
+_REPO_LIST_ADAPTER = TypeAdapter(list[GitHubRepoPayload])
+_RELEASE_LIST_ADAPTER = TypeAdapter(list[GitHubReleasePayload])
 
 
 def get_headers() -> dict[str, str]:
     token = config("GITHUB_TOKEN", default=None)
-    headers = {"Accept": "application/vnd.github.v3+json"}
-    if token:
-        headers["Authorization"] = f"token {token}"
+    headers = f.compact(
+        {
+            "Accept": GITHUB_ACCEPT_HEADER,
+            "Authorization": f"token {token}" if token else None,
+        }
+    )
+    # funcy.compact returns a union of collection types in pyright without stubs
+    assert isinstance(headers, dict)
     return headers
 
 
-def github_api_get(url: str) -> list | dict:
-    headers = get_headers()
-    resp = requests.get(url, headers=headers)
+def github_api_get_bytes(url: str) -> bytes:
+    resp = httpx.get(url, headers=get_headers(), timeout=HTTP_TIMEOUT_SECONDS)
     resp.raise_for_status()
-    return resp.json()
+    return resp.content
 
 
 def summarize_with_gemini(prompt: str) -> str:
+    """
+    Send a prompt to Google Gemini via pydantic-ai and return the generated text.
+    """
+
     api_key = config("GOOGLE_API_KEY", default=None)
     if not api_key:
         raise RuntimeError("GOOGLE_API_KEY must be set when using --summarize")
 
-    model_name = config("GEMINI_MODEL", default="gemini-flash-latest")
-    ai_retries = config("AI_RETRIES", cast=int, default=10)
+    model_name = config("GEMINI_MODEL", default=DEFAULT_GEMINI_MODEL)
+    ai_retries = config("AI_RETRIES", cast=int, default=DEFAULT_AI_RETRIES)
+
     log.info("requesting gemini summary", model=model_name)
     log.debug("gemini summary prompt", prompt=prompt)
 
@@ -44,7 +119,6 @@ def summarize_with_gemini(prompt: str) -> str:
         model,
         output_type=str,
         retries=ai_retries,
-        output_retries=ai_retries,
     )
 
     result = agent.run_sync(prompt)
@@ -53,179 +127,213 @@ def summarize_with_gemini(prompt: str) -> str:
     return result.output
 
 
-def fetch_all_repos(username: str) -> list[dict]:
+def fetch_all_repos(username: str) -> list[GitHubRepoPayload]:
+    """
+    Fetch all non-fork repositories with a non-empty description for a GitHub user.
+    """
+
     log.info("fetching all repos", username=username)
-    repos = []
+    repos: list[GitHubRepoPayload] = []
     page = 1
-    per_page = 100
+
     while True:
-        url = f"https://api.github.com/users/{username}/repos?per_page={per_page}&page={page}"
-        data = github_api_get(url)
-        if not data:
+        url = (
+            f"{GITHUB_API_BASE_URL}/users/{username}/repos"
+            f"?per_page={REPOS_PER_PAGE}&page={page}"
+        )
+        page_repos = _REPO_LIST_ADAPTER.validate_json(github_api_get_bytes(url))
+        if not page_repos:
             break
+
         repos.extend(
-            [
-                repo
-                for repo in data
-                if not repo.get("fork") and (repo.get("description") or "").strip()
-            ]
+            repo
+            for repo in page_repos
+            if not repo.fork and (repo.description or "").strip()
         )
         page += 1
+
     log.info("all repos fetched", count=len(repos), username=username)
     return repos
 
 
-def fetch_releases(username: str, last_checked: Instant, repos: list[dict]) -> list[dict]:
-    log.info("fetching releases", username=username)
-    releases = []
-    for repo in repos:
-        repo_name = repo["name"]
-        releases_url = f"https://api.github.com/repos/{username}/{repo_name}/releases"
-        repo_releases = github_api_get(releases_url)
-        if not repo_releases:
-            continue
+def _fetch_repo_releases_since(
+    repo_full_name: str, last_checked: Instant
+) -> list[GitHubReleasePayload]:
+    recent: list[GitHubReleasePayload] = []
+    page = 1
 
-        for release in repo_releases:
-            release_date = Instant.parse_iso(release["published_at"])
+    while True:
+        url = (
+            f"{GITHUB_API_BASE_URL}/repos/{repo_full_name}/releases"
+            f"?per_page={REPOS_PER_PAGE}&page={page}"
+        )
+        page_releases = _RELEASE_LIST_ADAPTER.validate_json(github_api_get_bytes(url))
+        if not page_releases:
+            break
+
+        reached_cutoff = False
+        for release in page_releases:
+            # draft releases have no published_at timestamp
+            if not release.published_at:
+                continue
+
+            release_date = Instant.parse_iso(release.published_at)
             if release_date <= last_checked:
+                reached_cutoff = True
                 break
 
+            recent.append(release)
+
+        if reached_cutoff or len(page_releases) < REPOS_PER_PAGE:
+            break
+
+        page += 1
+
+    return recent
+
+
+def fetch_releases(
+    username: str, last_checked: Instant, repos: list[GitHubRepoPayload]
+) -> list[GitHubRelease]:
+    """
+    Fetch published releases created after last_checked across the user's repositories.
+    """
+
+    log.info("fetching releases", username=username)
+    releases: list[GitHubRelease] = []
+
+    for repo in repos:
+        repo_full_name = repo.full_name or f"{username}/{repo.name}"
+        repo_releases = _fetch_repo_releases_since(repo_full_name, last_checked)
+
+        for release in repo_releases:
+            assert release.published_at is not None
             releases.append(
-                {
-                    "repo": repo_name,
-                    "tag": release["tag_name"],
-                    "date": release["published_at"],
-                    "name": release["name"] or release["tag_name"],
-                    "repo_url": repo["html_url"],
-                    "url": release["html_url"],
-                    "description": release["body"] if release["body"] else "No description",
-                    "owner": username,
-                }
+                GitHubRelease(
+                    repo=repo.name,
+                    tag=release.tag_name,
+                    date=release.published_at,
+                    name=release.name or release.tag_name,
+                    repo_url=repo.html_url,
+                    url=release.html_url,
+                    description=release.body or "No description",
+                    owner=username,
+                )
             )
+
     log.info("releases fetched", count=len(releases), username=username)
     return releases
 
 
-def fetch_contributed_repos(username: str, last_checked: Instant) -> list[dict]:
+def fetch_contributed_repos(
+    username: str, last_checked: Instant
+) -> list[GitHubRepoPayload]:
     """
-    Find repositories where the user has authored commits.
+    Find repositories owned by others where the user has authored commits since last_checked.
 
-    GitHub does not provide an API to search release notes across all repositories.
-    As a workaround, we search for commits authored by the user to identify repositories
-    they've contributed to, then filter releases from those repos for ones mentioning the user.
+    GitHub does not provide an API to search release notes across all repositories, so we
+    search authored commits first and then inspect releases on those repositories.
     """
+
     log.info("fetching repos with user commits", username=username)
-    last_checked_str = last_checked.format_iso().split("T")[0]
+    last_checked_date = last_checked.format_iso().split("T")[0]
+    search_url = (
+        f"{GITHUB_API_BASE_URL}/search/commits"
+        f"?q=author:{username}+committer-date:>{last_checked_date}"
+        f"&per_page={REPOS_PER_PAGE}"
+    )
 
-    search_url = f"https://api.github.com/search/commits?q=author:{username}+committer-date:>{last_checked_str}&per_page=100"
+    payload = GitHubCommitSearchPayload.model_validate_json(
+        github_api_get_bytes(search_url)
+    )
 
-    try:
-        data = github_api_get(search_url)
-    except Exception as e:
-        log.warning("failed to search for user commits", error=str(e))
-        return []
+    seen_repos: set[str] = set()
+    repos: list[GitHubRepoPayload] = []
 
-    if not data or "items" not in data:
-        log.info("no repos with user commits found")
-        return []
-
-    seen_repos = set()
-    repos = []
-
-    for commit in data["items"]:
-        if "repository" not in commit:
+    for commit in payload.items:
+        repo = commit.repository
+        if repo is None or repo.owner is None:
             continue
 
-        repo = commit["repository"]
-        repo_full_name = repo["full_name"]
-        repo_owner = repo["owner"]["login"]
-
-        if repo_owner == username:
+        if repo.owner.login == username or repo.full_name in seen_repos:
             continue
 
-        if repo_full_name in seen_repos:
-            continue
-
-        seen_repos.add(repo_full_name)
+        seen_repos.add(repo.full_name)
         repos.append(repo)
 
     log.info("repos with user commits found", count=len(repos), username=username)
     return repos
 
 
-def fetch_cross_user_releases(username: str, last_checked: Instant, repos: list[dict]) -> list[dict]:
+def fetch_cross_user_releases(
+    username: str, last_checked: Instant, repos: list[GitHubRepoPayload]
+) -> list[GitHubRelease]:
     """
-    Fetch releases from contributed repositories where the user is mentioned.
+    Fetch releases from contributed repositories whose release body mentions the user.
+    """
 
-    Filters releases to only include those where the username appears in the release body,
-    as these are likely releases where the user is credited as a contributor.
-    """
     log.info("fetching cross-user releases mentioning user", username=username)
-    releases = []
-
+    releases: list[GitHubRelease] = []
     username_lower = username.lower()
 
     for repo in repos:
-        repo_full_name = repo["full_name"]
-        releases_url = f"https://api.github.com/repos/{repo_full_name}/releases"
-
-        try:
-            repo_releases = github_api_get(releases_url)
-        except Exception as e:
-            log.warning("failed to fetch releases", repo=repo_full_name, error=str(e))
-            continue
-
-        if not repo_releases:
-            continue
+        repo_releases = _fetch_repo_releases_since(repo.full_name, last_checked)
+        owner_login = repo.owner.login if repo.owner else ""
 
         for release in repo_releases:
-            release_date = Instant.parse_iso(release["published_at"])
-
-            if release_date <= last_checked:
-                break
-
-            release_body = (release.get("body") or "").lower()
-
-            if username_lower not in release_body and f"@{username_lower}" not in release_body:
+            release_body = (release.body or "").lower()
+            if (
+                username_lower not in release_body
+                and f"@{username_lower}" not in release_body
+            ):
                 continue
 
+            assert release.published_at is not None
             releases.append(
-                {
-                    "repo": repo["name"],
-                    "tag": release["tag_name"],
-                    "date": release["published_at"],
-                    "name": release["name"] or release["tag_name"],
-                    "repo_url": repo["html_url"],
-                    "url": release["html_url"],
-                    "description": release["body"] if release["body"] else "No description",
-                    "owner": repo["owner"]["login"],
-                }
+                GitHubRelease(
+                    repo=repo.name,
+                    tag=release.tag_name,
+                    date=release.published_at,
+                    name=release.name or release.tag_name,
+                    repo_url=repo.html_url,
+                    url=release.html_url,
+                    description=release.body or "No description",
+                    owner=owner_login,
+                )
             )
 
     log.info("cross-user releases fetched", count=len(releases), username=username)
     return releases
 
 
-def fetch_new_repos(last_checked: Instant, repos: list[dict]) -> list[dict]:
+def fetch_new_repos(
+    last_checked: Instant, repos: list[GitHubRepoPayload]
+) -> list[GitHubRepo]:
     log.info("fetching new repos")
-    new_repos = []
+    new_repos: list[GitHubRepo] = []
+
     for repo in repos:
-        created_date = Instant.parse_iso(repo["created_at"])
+        if not repo.created_at:
+            continue
+
+        created_date = Instant.parse_iso(repo.created_at)
         if created_date <= last_checked:
             continue
+
         new_repos.append(
-            {
-                "name": repo["name"],
-                "created_at": repo["created_at"],
-                "description": repo["description"] or "No description",
-                "url": repo["html_url"],
-            }
+            GitHubRepo(
+                name=repo.name,
+                created_at=repo.created_at,
+                description=repo.description or "No description",
+                url=repo.html_url,
+            )
         )
+
     log.info("new repos fetched", count=len(new_repos))
     return new_repos
 
 
-def fetch_github_activity(username: str, last_checked: str) -> dict:
+def fetch_github_activity(username: str, last_checked: str) -> GitHubActivity:
     log.info("fetching github activity", username=username, last_checked=last_checked)
     last_checked_dt = Instant.parse_iso(last_checked)
 
@@ -233,34 +341,45 @@ def fetch_github_activity(username: str, last_checked: str) -> dict:
     user_releases = fetch_releases(username, last_checked_dt, repos)
 
     contributed_repos = fetch_contributed_repos(username, last_checked_dt)
-    cross_user_releases = fetch_cross_user_releases(username, last_checked_dt, contributed_repos)
+    cross_user_releases = fetch_cross_user_releases(
+        username, last_checked_dt, contributed_repos
+    )
 
-    all_releases = user_releases + cross_user_releases
+    all_releases = [*user_releases, *cross_user_releases]
+    activity = GitHubActivity(
+        releases=all_releases,
+        new_repos=fetch_new_repos(last_checked_dt, repos),
+    )
 
-    activity = {
-        "releases": all_releases,
-        "new_repos": fetch_new_repos(last_checked_dt, repos),
-    }
-    log.info("github activity fetched", username=username, total_releases=len(all_releases))
+    log.info(
+        "github activity fetched", username=username, total_releases=len(all_releases)
+    )
     return activity
 
 
-def filter_releases_for_new_repos(activity: dict) -> dict:
-    new_repo_names = {repo["name"] for repo in activity.get("new_repos", [])}
+def filter_releases_for_new_repos(activity: GitHubActivity) -> GitHubActivity:
+    new_repo_names = {repo.name for repo in activity.new_repos}
     filtered_releases = [
-        release
-        for release in activity.get("releases", [])
-        if release["repo"] not in new_repo_names
+        release for release in activity.releases if release.repo not in new_repo_names
     ]
-    removed = len(activity.get("releases", [])) - len(filtered_releases)
+
+    removed = len(activity.releases) - len(filtered_releases)
     if removed:
         log.info("filtered releases overlapping new repos", removed=removed)
-    updated_activity = dict(activity)
-    updated_activity["releases"] = filtered_releases
-    return updated_activity
+
+    return GitHubActivity(
+        releases=filtered_releases,
+        new_repos=list(activity.new_repos),
+    )
 
 
-def generate_summary_prompt(activity: dict, username: str = "iloveitaly") -> str:
+def generate_summary_prompt(
+    activity: GitHubActivity, username: str = "iloveitaly"
+) -> str:
+    """
+    Render the Gemini prompt summarizing recent GitHub releases and newly created repositories.
+    """
+
     log.debug("generating summary prompt")
     filtered_activity = filter_releases_for_new_repos(activity)
     template_str = """
@@ -331,6 +450,7 @@ Below is the GitHub activity data to summarize.
 """
     template = Template(template_str)
     prompt = template.render(activity=filtered_activity, username=username)
+
     log.debug("summary prompt generated")
     return prompt
 
@@ -349,20 +469,22 @@ def main(
     days: int,
     output_file: str | None,
     summarize: bool,
-):
-    last_checked = Instant.now().to_system_tz().add(days=-days).format_iso()
+) -> None:
+    last_checked = Instant.now().to_tz(SYSTEM_TZ).add(days=-days).format_iso()
     activity = fetch_github_activity(username, last_checked)
     prompt = generate_summary_prompt(activity, username)
+
     if summarize:
         summary = summarize_with_gemini(prompt)
         if output_file:
-            Path(output_file).write_text(summary)
-        else:
-            click.echo(summary)
+            Path(output_file).write_text(summary, encoding="utf-8")
+            return
+
+        click.echo(summary)
         return
 
     if output_file:
-        Path(output_file).write_text(prompt)
+        Path(output_file).write_text(prompt, encoding="utf-8")
         return
 
     click.echo(prompt)
