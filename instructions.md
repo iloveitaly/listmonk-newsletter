@@ -17,6 +17,7 @@ Coding instructions for all programming languages:
 - If terminal commands are failing because of missing variables or commands which are unrelated to your current task, stop your work and let me know.
 - Don't worry about fixing lint errors or running lint scripts unless I specifically ask you to.
 - When implementing workarounds for tooling limitations (like using `Any` for unresolvable types) or handling non-obvious edge cases, always add a brief inline comment explaining the technical reasoning.
+- Add a `TODO` comment to temporary workarounds that should be removed later
 - Reserve exact-width `#`-box section separators for long files requiring organization, though they should not be necessary in the large majority of cases (separate files is generally better).
 - Complex functions, classes, etc (i.e. more than 10 lines or so) should have a concise docstr or comment describing their purpose.
 
@@ -41,7 +42,9 @@ session_id = client_secret_id.split("_secret")[0]
 
 ### Code Comments
 
-Default to no comment. Names, structure, and the command itself should explain what the code does.
+Focus on self-documentation. Names, structure, and the command itself should explain what the code does.
+
+Comments and docstrings should explain actual business rules, user-visible behavior, or non-obvious technical constraints; avoid restating code structure or claiming unenforced behavior.
 
 The reader is a world-class engineer who may not know this domain or every third-party system. Add a concise one-line comment only when they would otherwise miss *why*:
 
@@ -80,16 +83,48 @@ docker cp tmp-js-container:/app/build/production/client public
 
 Pay careful attention to these instructions when running tests, generating database migrations, or otherwise figuring out how to operate this project:
 
+- When addressing review feedback, apply the underlying lesson to comparable code added or changed on the branch, not just the commented location.
 - Run `just` to understand the more important workflow commands.
   - Run `just --list` to see all available pre-written workflow development commands.
 - **IMPORTANT:** Never manually set environment variables that are required. You can set optional variables for debugging, but any missing required environment variables is an error that should be reported and you should stop your work immediately.
 - Do not worry about cleaning up the environment. This is done automatically.
 - Run python code with `uv run python`
-- Use `pytest` to run tests. If tests fail because of a configuration, environment, or system error: let me know and stop working.
+- Build required test assets before running `pytest`; report the exact failure and stop when configuration, environment, system, or migration issues block validation.
   - Initially run `pytest --ignore=tests/integration` then only run `pytest tests/integration`
   - When debugging integration tests look at `$PLAYWRIGHT_RESULT_DIRECTORY`. There's a directory for each test failure. In that directory you fill find a `failure.html` containing the rendered DOM of the page on failure and a screenshot of the contents. Use these to debug why it failed.
 - Do not attempt to create or run database migrations. Pause your work and let me know you need a migration run.
   - If you receive errors about missing migrations, missing tables, database connectivity, etc, stop your work and let me know.
+
+## Justfiles
+
+globs: just/*.just
+
+- Docs: https://raw.githubusercontent.com/casey/just/master/README.md
+- Never use `just_executable()` to reference the executable for `just`. If `just` DNE, then something is wrong adn you should stop your work and let me know.
+- You should not have to mutate `$PATH`. If you cannot find an expected binary, stop your work and let me know.
+- Do not create aliases unless explicitly asked
+- Separate scripts larger than 5 lines with newlines and comments for non-obvious logic
+- Do not use inline shebang unless it differs from the default
+- Use `_` convention, not `[private]`
+- Use uppercase for shell variable
+- File path constants must end with `_PATH` (e.g. `SHARED_ENV_PATH`, `JAVASCRIPT_PACKAGE_JSON_PATH`); directory constants must end with `_DIR` (e.g. `WEB_DIR`, `JINJA_TEMPLATE_DIR`); do not use `_FILE`
+
+Use the following script execution configuration:
+
+```justfile
+# zsh is the default shell under macos, let's mirror it everywhere
+set shell := ["zsh", "-ceuB", "-o", "pipefail", "-o", "extended_glob"]
+
+# determines what shell to use for [script]
+set script-interpreter := ["zsh", "-euB", "-o", "pipefail", "-o", "extended_glob"]
+```
+
+## Mise
+
+globs: mise*toml, .mise/tasks/**/*
+
+- Docs: https://mise.jdx.dev/llms.txt
+- When using mise tasks prefer `#MISE` comments over shell implementation of argument parsing, input validation, etc
 
 ## Python
 
@@ -104,7 +139,7 @@ When writing Python:
   * Prefer docstr to multi-line comments at the top of a function or file.
   * If a docstr does not span multiple lines, do not use triple-quoted strings.
   * If a comment or docstr is a single line, do not end it in a period.
-  * Add a newline after all docstrs.
+  * Put multiline docstring delimiters on separate lines; leave a blank line after every docstring.
 * Do not create `__init__` files unless specifically instructed
 * Use Pydantic models over dataclass or a typed dict.
 * Use SQLAlchemy for generating any SQL queries.
@@ -120,6 +155,8 @@ When writing Python:
 * Always make an explicit copy before mutating a dictionary that you did not create in the current narrow scope.
 * Never use `from __future__`
 * Always use `re.compile(pattern, re.VERBOSE)` and inline `#` comments to document the logic of each capture group or condition in any complex regular expression.
+* Prefix boolean-returning predicate functions with `is_`, `has_`, `can_`, or `should_`
+* Prefix validation functions that raise an exception or terminate execution on failure with `assert_` rather than `check_` or `verify_`.
 * **IMPORTANT** never edit app/generated/ files. These are autogenerated.
 
 ### Package Management
