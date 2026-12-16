@@ -85,32 +85,29 @@ def test_append_track_link_to_html() -> None:
     assert listmonk_newsletter.append_track_link_to_html("") == ""
 
 
-def test_state_persistence_and_legacy_migration(tmp_path: Path) -> None:
+def test_state_persistence(tmp_path: Path) -> None:
     state_path = tmp_path / "state.json"
 
     assert load_state(state_path) == NewsletterState()
 
-    (tmp_path / "processed_links.txt").write_text(
-        "https://example.com/1\nhttps://example.com/2\n", encoding="utf-8"
-    )
-    (tmp_path / "last_github_checked.txt").write_text(
-        "2026-01-01T00:00:00Z", encoding="utf-8"
-    )
-    (tmp_path / "last_readwise_checked.txt").write_text(
-        "2026-01-02T00:00:00Z", encoding="utf-8"
+    state_path.write_text("", encoding="utf-8")
+    assert load_state(state_path) == NewsletterState()
+
+    populated = NewsletterState(
+        processed_links=[
+            "https://example.com/1",
+            "https://example.com/2",
+        ],
+        last_github_checked="2026-01-01T00:00:00Z",
+        github_repo_checkpoints={
+            "https://github.com/iloveitaly/demo": "2026-01-03T00:00:00Z"
+        },
+        last_readwise_checked="2026-01-02T00:00:00Z",
     )
 
-    migrated = load_state(state_path)
-    assert migrated.processed_links == [
-        "https://example.com/1",
-        "https://example.com/2",
-    ]
-    assert migrated.last_github_checked == "2026-01-01T00:00:00Z"
-    assert migrated.last_readwise_checked == "2026-01-02T00:00:00Z"
-
-    save_state(migrated, state_path)
+    save_state(populated, state_path)
     assert state_path.exists()
-    assert load_state(state_path) == migrated
+    assert load_state(state_path) == populated
 
 
 def test_persist_campaign_state_and_merge_links(tmp_path: Path) -> None:

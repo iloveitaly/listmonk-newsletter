@@ -120,7 +120,7 @@ lint-fix:
 
 clean:
     rm -rf *.egg-info .venv tmp || true
-    rm -f data/state.json data/processed_links.txt data/last_github_checked.txt data/last_readwise_checked.txt || true
+    rm -f data/state.json || true
     find . -type f -name "*.pyc" -delete
     find . -type d -name "__pycache__" -delete || true
 
@@ -134,15 +134,43 @@ backup-db:
     cp -R data/ tmp/data/
 
 restore-db:
-    rm -f data/state.json data/*.txt || true
+    rm -f data/state.json || true
     cp -f tmp/data/state.json data/ 2>/dev/null || true
-    cp -f tmp/data/*.txt data/ 2>/dev/null || true
 
 pull-db:
-    docker --context orangepi cp orange-listmonk-newsletter-1:/app/data/state.json data/ 2>/dev/null || true
-    docker --context orangepi cp orange-listmonk-newsletter-1:/app/data/processed_links.txt data/ 2>/dev/null || true
-    docker --context orangepi cp orange-listmonk-newsletter-1:/app/data/last_github_checked.txt data/ 2>/dev/null || true
-    docker --context orangepi cp orange-listmonk-newsletter-1:/app/data/last_readwise_checked.txt data/ 2>/dev/null || true
+    docker --context orangepi cp orange-listmonk-newsletter-1:/app/data/state.json data/
+
+push-db:
+    docker --context orangepi cp data/state.json orange-listmonk-newsletter-1:/app/data/state.json
+
+# one-time manual migration: convert legacy data/*.txt state files into state.json
+[script]
+migrate-legacy-state DATA_DIR="data":
+    uv run python -c '
+    import sys
+    from pathlib import Path
+    from listmonk_newsletter.state import NewsletterState, save_state
+
+    data_dir = Path(sys.argv[1])
+
+    def read_opt(name: str) -> str | None:
+        path = data_dir / name
+        if not path.exists():
+            return None
+        text = path.read_text(encoding="utf-8").strip()
+        return text or None
+
+    links_text = read_opt("processed_links.txt")
+    links = [line.strip() for line in links_text.splitlines() if line.strip()] if links_text else []
+    state = NewsletterState(
+        processed_links=links,
+        last_github_checked=read_opt("last_github_checked.txt"),
+        last_readwise_checked=read_opt("last_readwise_checked.txt"),
+    )
+    target = data_dir / "state.json"
+    save_state(state, target)
+    print(f"Wrote {target} ({len(links)} links)")
+    ' "{{DATA_DIR}}"
 
 # output logs of the last failed 'build' workflow for the current branch
 [script]
