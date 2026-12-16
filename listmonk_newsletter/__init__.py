@@ -26,10 +26,9 @@ from .readwise import (
 )
 from .state import (
     DATA_DIR,
-    ROOT_DIR,
-    STATE_PATH,
     NewsletterState,
     load_state,
+    resolve_data_dir,
     save_state,
 )
 from .subject_generation import build_subject_entry, generate_subject_line
@@ -45,8 +44,9 @@ __all__ = ["__version__", "cli", "generate_campaign"]
 
 log = configure_logger()
 
-CONTENT_TEMPLATE_PATH = DATA_DIR / "template.j2"
-DEFAULT_PREVIEW_PATH = ROOT_DIR / "tmp" / "preview.html"
+CONTENT_TEMPLATE_FILENAME = "template.j2"
+CONTENT_TEMPLATE_PATH = DATA_DIR / CONTENT_TEMPLATE_FILENAME
+DEFAULT_PREVIEW_PATH = Path("tmp") / "preview.html"
 
 HTTP_TIMEOUT_SECONDS = 30.0
 MAX_RETRY_ATTEMPTS = 8
@@ -430,12 +430,13 @@ def render_email_content(
     github_summary: str | None,
     readwise_articles: list[ReadwiseArticle],
 ) -> str:
+    data_dir = resolve_data_dir()
     env = jinja2.Environment(
-        loader=jinja2.FileSystemLoader(searchpath=str(ROOT_DIR)),
+        loader=jinja2.FileSystemLoader(searchpath=str(data_dir)),
         autoescape=jinja2.select_autoescape(["html", "xml"]),
     )
 
-    template = env.get_template(str(CONTENT_TEMPLATE_PATH.relative_to(ROOT_DIR)))
+    template = env.get_template(CONTENT_TEMPLATE_FILENAME)
     rendered_content = template.render(
         entries=new_entries,
         github_summary=github_summary,
@@ -487,7 +488,7 @@ def persist_campaign_state(
     github_checkpoint: str | None,
     readwise_checkpoint: ZonedDateTime | None,
     github_repo_checkpoints: dict[str, str] | None = None,
-    state_path: Path = STATE_PATH,
+    state_path: Path | None = None,
 ) -> None:
     updated_links = (
         all_entry_links

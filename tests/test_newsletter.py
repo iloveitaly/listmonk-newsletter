@@ -17,7 +17,13 @@ from listmonk_newsletter.readwise import (
     limit_readwise_articles,
     parse_readwise_article,
 )
-from listmonk_newsletter.state import NewsletterState, load_state, save_state
+from listmonk_newsletter.state import (
+    ROOT_DIR,
+    NewsletterState,
+    load_state,
+    resolve_data_dir,
+    save_state,
+)
 from listmonk_newsletter.summarize_github import (
     GitHubActivity,
     GitHubRelease,
@@ -108,6 +114,26 @@ def test_state_persistence(tmp_path: Path) -> None:
     save_state(populated, state_path)
     assert state_path.exists()
     assert load_state(state_path) == populated
+
+
+def test_resolve_data_dir_priority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    custom_dir = tmp_path / "custom-data"
+    custom_dir.mkdir()
+    monkeypatch.setenv("DATA_DIR", str(custom_dir))
+    assert resolve_data_dir() == custom_dir.resolve()
+
+    monkeypatch.delenv("DATA_DIR")
+    cwd_with_data = tmp_path / "workspace"
+    (cwd_with_data / "data").mkdir(parents=True)
+    monkeypatch.chdir(cwd_with_data)
+    assert resolve_data_dir() == (cwd_with_data / "data").resolve()
+
+    empty_cwd = tmp_path / "empty-cwd"
+    empty_cwd.mkdir()
+    monkeypatch.chdir(empty_cwd)
+    assert resolve_data_dir() == ROOT_DIR / "data"
 
 
 def test_persist_campaign_state_and_merge_links(tmp_path: Path) -> None:
