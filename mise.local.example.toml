@@ -1,0 +1,47 @@
+# Local overrides for this checkout. Gitignored.
+# `just setup` copies this file to mise.local.toml when that file is missing.
+# Edit this file directly. `mise set` writes mise.toml, not mise.local.toml.
+
+[env]
+# LOG_LEVEL = "INFO"
+
+LISTMONK_URL = "https://listmonk.app"
+LISTMONK_USERNAME = "username"
+LISTMONK_API_TOKEN = "api-token"
+
+RSS_URL = "https://blog.com/feed"
+
+# which listmonk template to use, should be an empty template
+LISTMONK_TEMPLATE = "4"
+
+# comma-separated listmonk list ids to send the campaign to (default: 1)
+LISTMONK_LIST_IDS = "1"
+
+# title to use for the campaign
+LISTMONK_TITLE = "Latest Posts from Example"
+
+# optional: when to send the campaign after it's been created
+LISTMONK_SEND_AT = "monday 5am"
+
+# optional: generate campaign subject lines with Gemini
+LISTMONK_GEMINI_SUBJECT = "false"
+
+# list of emails to send test campaigns to
+LISTMONK_TEST_EMAILS = "test@example.com,test2@example.com"
+
+# cron-style schedule for when to generate the newsletter
+SCHEDULE = "0 6 * * 1"
+
+# optional: github activity summary + gemini subject generation
+GITHUB_TOKEN = ""
+GITHUB_USERNAME = ""
+GITHUB_SUMMARY_DAYS = "30"
+GOOGLE_API_KEY = ""
+
+# optional: readwise reader integration
+# get your token from https://readwise.io/access_token
+READWISE_API_TOKEN = ""
+# tag to filter articles (e.g., "newsletter", "public", "share")
+READWISE_TAG = "newsletter"
+# optional: days to look back on first run (default: 30)
+READWISE_SUMMARY_DAYS = "30"

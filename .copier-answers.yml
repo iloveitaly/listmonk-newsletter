@@ -1,0 +1,2 @@
+# this exact file name is required in this exact location if updates are to work
+{"_commit": "v1.1.0-11-g8600b74", "_src_path": "https://github.com/iloveitaly/python-package-template.git", "project_name": "listmonk-newsletter", "full_name": "Michael Bianco", "email": "mike@mikebian.co", "github_username": "iloveitaly", "build_workflow": "release_please", "publish_docker_image": true, "add_llm_rules": true, "include_postgres": false, "is_cli_tool": true}

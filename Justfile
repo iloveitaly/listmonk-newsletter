@@ -7,20 +7,21 @@ set script-interpreter := ["zsh", "-euB", "-o", "pipefail", "-o", "extended_glob
 # prevent gh commands from hanging on an interactive pager
 export GH_PAGER := "cat"
 
-# set up the python environment
+# set up the python environment. mise creates and activates .venv when the shell is activated.
 setup:
-    [ -f .envrc ] || cp .envrc-example .envrc
+    [ -f mise.local.toml ] || cp mise.local.example.toml mise.local.toml
     uv venv --allow-existing && uv sync
     # installs a .pth file into the virtualenv for colored tracebacks
     uv run beautiful-traceback
-    if [ -f instructions.md ]; then uvx llm-ide-rules explode; fi
+    # keep IDE-specific rule files and ignore entries in sync with instructions.md
+    if [ -f instructions.md ]; then uvx llm-ide-rules explode && uvx llm-ide-rules ignores; fi
     @echo "activate: source ./.venv/bin/activate"
 
 # install this checkout globally in editable mode, including existing mise environments
 [script]
 install_editable:
     command -v jq >/dev/null
-    METADATA=$(uv run --no-project --python '>=3.12' python -c 'import json, tomllib; from pathlib import Path; p = tomllib.loads(Path("pyproject.toml").read_text())["project"]; print(json.dumps({"name": p["name"], "scripts": list(p.get("scripts", {}))}))')
+    METADATA=$(uv run --no-project --python '>=3.13' python -c 'import json, tomllib; from pathlib import Path; p = tomllib.loads(Path("pyproject.toml").read_text())["project"]; print(json.dumps({"name": p["name"], "scripts": list(p.get("scripts", {}))}))')
     PACKAGE=$(echo "$METADATA" | jq -r '.name')
     # python distribution names are normalized for uv/pipx environment directories
     ENV_NAME=$(echo "$PACKAGE" | tr '[:upper:]' '[:lower:]' | sed -E 's/[-_.]+/-/g')
@@ -57,11 +58,20 @@ install_editable:
 [script]
 [arg("bump_constraints", long="bump-constraints", value="true", help="Bump pyproject.toml minimum constraints using uv-bump")]
 upgrade bump_constraints="false":
-    mise self-update --yes
+    # A system-managed mise binary (for example /usr/local/bin/mise) cannot replace itself.
+    # Keep going so tool and dependency upgrades still run.
+    mise self-update --yes || echo "mise self-update skipped"
     # upgrade keeps the backend recorded in mise.lock; switch first so the bump uses the registry's current backend
     mise backends switch --yes
     mise upgrade --yes --local
+    # Upgrade rewrites the current platform. Lock refreshes the other lockfile_platforms entries.
+    mise lock
     uv sync --all-groups --all-extras -U
+
+    # Re-explode local instructions.md. Do not re-download; download's default repo
+    # is not the python-package-prompts repo this template copies from, and a
+    # download would replace project-specific edits.
+    if [ -f instructions.md ]; then uvx llm-ide-rules explode && uvx llm-ide-rules ignores; fi
 
     if [ "{{bump_constraints}}" = "true" ]; then
         uvx uv-bump -v
@@ -79,20 +89,11 @@ lint FILES=".":
         uv run ruff check --output-format=github {{FILES}} || EXIT_CODE=$?
         uv run ruff format --check {{FILES}} || EXIT_CODE=$?
 
-        uv run pyright {{FILES}} --outputjson > pyright_report.json || EXIT_CODE=$?
-        jq -r \
-            --arg root "${GITHUB_WORKSPACE:-}/" \
-            '
-                .generalDiagnostics[] |
-                .file as $file |
-                ($file | sub("^\\Q\($root)\\E"; "")) as $rel_file |
-                "::\(.severity) file=\($rel_file),line=\(.range.start.line),endLine=\(.range.end.line),col=\(.range.start.character),endColumn=\(.range.end.character)::\($rel_file):\(.range.start.line): \(.message)"
-            ' < pyright_report.json
-        rm pyright_report.json
+        uv run ty check --output-format=github {{FILES}} || EXIT_CODE=$?
     else
         uv run ruff check {{FILES}} || EXIT_CODE=$?
         uv run ruff format --check {{FILES}} || EXIT_CODE=$?
-        uv run pyright {{FILES}} || EXIT_CODE=$?
+        uv run ty check {{FILES}} || EXIT_CODE=$?
     fi
 
     # scan git history for secrets; run `just gitleaks_baseline` to update .gitleaksignore
@@ -122,6 +123,11 @@ clean:
     rm -f data/state.json data/processed_links.txt data/last_github_checked.txt data/last_readwise_checked.txt || true
     find . -type f -name "*.pyc" -delete
     find . -type d -name "__pycache__" -delete || true
+
+# update copier template
+update_from_upstream_template:
+    uv tool run --with jinja2_shell_extension \
+        copier@latest update --vcs-ref=HEAD --trust --skip-tasks --skip-answered
 
 backup-db:
     mkdir -p tmp

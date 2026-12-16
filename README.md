@@ -4,7 +4,7 @@ Generate a [listmonk](https://listmonk.app) newsletter digest campaign from an R
 
 ## Usage
 
-Best way to use [this is docker](docker-compose.yml) and set it to run on a schedule. Check out the envrc-example for configuration details.
+Best way to use [this is docker](docker-compose.yml) and set it to run on a schedule. Check out [mise.local.example.toml](mise.local.example.toml) for configuration details (`just setup` copies it to `mise.local.toml` for local development).
 
 Some useful commands:
 

@@ -4,6 +4,8 @@
 .venv
 .env
 .envrc
+mise.local.toml
+mise.*.local.toml
 *.egg-info
 tmp/
 playground/
