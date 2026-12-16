@@ -57,6 +57,7 @@ class ReadwiseArticle(BaseModel):
     word_count: int | None = None
     reading_progress: float
     updated_at: str
+    tagged_at: str | None = None
     notes: str | None = None
     summary: str | None = None
 
@@ -136,7 +137,8 @@ def parse_readwise_article(
     tag_created = Instant.from_timestamp(
         doc.tags[tag].created, unit="millisecond"
     ).to_tz(SYSTEM_TZ)
-    if tag_created < since:
+    # exclude exact boundary matches so watermarked articles are not re-included
+    if tag_created <= since:
         log.info(
             "skipping article: tag created before cutoff",
             article_id=doc.id,
@@ -162,9 +164,44 @@ def parse_readwise_article(
         word_count=doc.word_count,
         reading_progress=doc.reading_progress,
         updated_at=doc.updated_at,
+        tagged_at=tag_created.format_iso(),
         notes=doc.notes,
         summary=doc.summary,
     )
+
+
+def _article_timestamp(article: ReadwiseArticle) -> Instant:
+    return Instant.parse_iso(article.tagged_at or article.updated_at)
+
+
+def limit_readwise_articles(
+    articles: list[ReadwiseArticle],
+    max_links: int,
+) -> tuple[list[ReadwiseArticle], ZonedDateTime | None]:
+    """
+    Return up to max_links articles in oldest-first order and a watermark when truncated.
+    """
+
+    assert max_links > 0
+
+    sorted_articles = sorted(
+        articles,
+        key=lambda article: (_article_timestamp(article), article.id),
+    )
+    if len(sorted_articles) <= max_links:
+        return sorted_articles, None
+
+    selected = sorted_articles[:max_links]
+    watermark = _article_timestamp(selected[-1]).to_tz(SYSTEM_TZ)
+
+    log.info(
+        "readwise articles limited",
+        total=len(sorted_articles),
+        included=len(selected),
+        max_links=max_links,
+        watermark=watermark.format_iso(),
+    )
+    return selected, watermark
 
 
 def get_readwise_articles(
@@ -195,6 +232,7 @@ def get_readwise_articles(
         if page_cursor is None or not page_cursor:
             break
 
+    articles.sort(key=lambda article: (_article_timestamp(article), article.id))
     log.info("fetched readwise articles", count=len(articles))
     return articles
 

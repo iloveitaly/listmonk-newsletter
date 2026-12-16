@@ -14,6 +14,7 @@ from listmonk_newsletter.readwise import (
     ReadwiseArticle,
     ReadwiseDocumentPayload,
     ReadwiseTagPayload,
+    limit_readwise_articles,
     parse_readwise_article,
 )
 from listmonk_newsletter.state import NewsletterState, load_state, save_state
@@ -302,6 +303,22 @@ def test_parse_readwise_article() -> None:
     parsed = parse_readwise_article(doc_without_source, "public", cutoff)
     assert parsed is not None
     assert parsed.url == "https://read.readwise.io/read/doc-1"
+    assert (
+        parsed.tagged_at
+        == Instant.parse_iso("2026-01-12T00:00:00Z").to_tz(SYSTEM_TZ).format_iso()
+    )
+
+    exact_ms = int(cutoff.to_instant().timestamp(unit="millisecond"))
+    doc_at_cutoff = ReadwiseDocumentPayload(
+        id="doc-exact",
+        url="https://read.readwise.io/read/doc-exact",
+        source_url="https://example.com/exact",
+        title="Exact Boundary Article",
+        reading_progress=1.0,
+        updated_at="2026-01-10T00:00:00Z",
+        tags={"public": ReadwiseTagPayload(created=exact_ms)},
+    )
+    assert parse_readwise_article(doc_at_cutoff, "public", cutoff) is None
 
     doc_old_tag = ReadwiseDocumentPayload(
         id="doc-2",
@@ -321,3 +338,219 @@ def test_readwise_retry_predicate() -> None:
     assert readwise.should_retry_readwise_error(_http_status_error(401)) is False
     assert readwise.should_retry_readwise_error(_http_status_error(429)) is True
     assert readwise.should_retry_readwise_error(_http_status_error(502)) is True
+
+
+def _make_readwise_doc(doc_id: str, tagged_iso: str) -> ReadwiseDocumentPayload:
+    tagged_ms = int(Instant.parse_iso(tagged_iso).timestamp(unit="millisecond"))
+    return ReadwiseDocumentPayload(
+        id=doc_id,
+        url=f"https://read.readwise.io/read/{doc_id}",
+        source_url=f"https://example.com/{doc_id}",
+        title=f"Article {doc_id}",
+        reading_progress=1.0,
+        updated_at=tagged_iso,
+        notes="Great note",
+        tags={"newsletter": ReadwiseTagPayload(created=tagged_ms)},
+    )
+
+
+def test_limit_readwise_articles_fifo_drain() -> None:
+    docs = [
+        _make_readwise_doc("a3", "2026-01-03T12:00:00Z"),
+        _make_readwise_doc("a1", "2026-01-01T12:00:00Z"),
+        _make_readwise_doc("a5", "2026-01-05T12:00:00Z"),
+        _make_readwise_doc("a2", "2026-01-02T12:00:00Z"),
+        _make_readwise_doc("a4", "2026-01-04T12:00:00Z"),
+        _make_readwise_doc("a6", "2026-01-06T12:00:00Z"),
+        _make_readwise_doc("a7", "2026-01-07T12:00:00Z"),
+    ]
+
+    initial_cutoff = Instant.parse_iso("2025-12-31T00:00:00Z").to_tz(SYSTEM_TZ)
+    first_parsed = [
+        article
+        for doc in docs
+        if (article := parse_readwise_article(doc, "newsletter", initial_cutoff))
+        is not None
+    ]
+
+    first_batch, watermark = limit_readwise_articles(first_parsed, max_links=5)
+    assert [article.id for article in first_batch] == ["a1", "a2", "a3", "a4", "a5"]
+    assert watermark is not None
+    assert watermark.to_instant() == Instant.parse_iso("2026-01-05T12:00:00Z")
+
+    second_parsed = [
+        article
+        for doc in docs
+        if (article := parse_readwise_article(doc, "newsletter", watermark)) is not None
+    ]
+    second_batch, second_watermark = limit_readwise_articles(second_parsed, max_links=5)
+    assert [article.id for article in second_batch] == ["a6", "a7"]
+    assert second_watermark is None
+
+
+def _make_github_repo(name: str, created_at: str) -> GitHubRepo:
+    return GitHubRepo(
+        name=name,
+        created_at=created_at,
+        description=f"Repo {name}",
+        url=f"https://github.com/iloveitaly/{name}",
+    )
+
+
+def _make_github_release(
+    repo: str,
+    tag: str,
+    date: str,
+    owner: str = "iloveitaly",
+) -> GitHubRelease:
+    repo_url = f"https://github.com/{owner}/{repo}"
+    return GitHubRelease(
+        repo=repo,
+        tag=tag,
+        date=date,
+        name=tag,
+        repo_url=repo_url,
+        url=f"{repo_url}/releases/tag/{tag}",
+        description=f"Release {tag}",
+        owner=owner,
+    )
+
+
+def test_limit_github_activity_distinct_repos_and_drain() -> None:
+    all_new_repos = [
+        _make_github_repo("repo-1", "2026-01-01T10:00:00Z"),
+        _make_github_repo("repo-4", "2026-01-06T10:00:00Z"),
+    ]
+    all_releases = [
+        # initial release on repo-1 before cutoff should stay absorbed into repo-1
+        _make_github_release("repo-1", "v0.1.0", "2026-01-02T10:00:00Z"),
+        _make_github_release("repo-2", "v1.0.0", "2026-01-03T10:00:00Z"),
+        # multiple releases of repo-2 before cutoff consolidate into one distinct repo
+        _make_github_release("repo-2", "v1.1.0", "2026-01-04T10:00:00Z"),
+        _make_github_release("repo-3", "v2.0.0", "2026-01-05T10:00:00Z"),
+        # release of repo-2 occurring after the 3-repo cutoff should wait for next run
+        _make_github_release("repo-2", "v1.2.0", "2026-01-07T10:00:00Z"),
+        _make_github_release("repo-5", "v0.5.0", "2026-01-08T10:00:00Z", owner="other"),
+    ]
+
+    first_activity = GitHubActivity(releases=all_releases, new_repos=all_new_repos)
+    limited, watermark = summarize_github.limit_github_activity(
+        first_activity, max_links=3
+    )
+
+    assert [repo.name for repo in limited.new_repos] == ["repo-1"]
+    assert [(release.repo, release.tag) for release in limited.releases] == [
+        ("repo-1", "v0.1.0"),
+        ("repo-2", "v1.0.0"),
+        ("repo-2", "v1.1.0"),
+        ("repo-3", "v2.0.0"),
+    ]
+    assert watermark == Instant.parse_iso("2026-01-05T10:00:00Z")
+
+    # next run fetches items strictly after the watermark
+    remaining_activity = GitHubActivity(
+        new_repos=[
+            repo
+            for repo in all_new_repos
+            if Instant.parse_iso(repo.created_at) > watermark
+        ],
+        releases=[
+            release
+            for release in all_releases
+            if Instant.parse_iso(release.date) > watermark
+        ],
+    )
+    second_limited, second_watermark = summarize_github.limit_github_activity(
+        remaining_activity, max_links=3
+    )
+
+    assert [repo.name for repo in second_limited.new_repos] == ["repo-4"]
+    assert [(release.repo, release.tag) for release in second_limited.releases] == [
+        ("repo-2", "v1.2.0"),
+        ("repo-5", "v0.5.0"),
+    ]
+    assert second_watermark is None
+
+
+def test_build_readwise_articles_respects_max_links_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("READWISE_API_TOKEN", "test-token")
+    monkeypatch.setenv("READWISE_TAG", "newsletter")
+    monkeypatch.setenv("READWISE_MAX_LINKS", "2")
+
+    sample_articles = [
+        ReadwiseArticle(
+            id=f"art-{day}",
+            url=f"https://example.com/{day}",
+            title=f"Title {day}",
+            reading_progress=1.0,
+            updated_at=f"2026-01-0{day}T12:00:00Z",
+            tagged_at=f"2026-01-0{day}T12:00:00Z",
+        )
+        for day in (3, 1, 2)
+    ]
+    monkeypatch.setattr(
+        listmonk_newsletter,
+        "get_readwise_articles",
+        lambda **_: sample_articles,
+    )
+
+    articles, checkpoint = listmonk_newsletter.build_readwise_articles(
+        NewsletterState(last_readwise_checked="2025-12-31T00:00:00Z")
+    )
+
+    assert [article.id for article in articles] == ["art-1", "art-2"]
+    assert checkpoint is not None
+    assert checkpoint.to_instant() == Instant.parse_iso("2026-01-02T12:00:00Z")
+
+
+def test_build_github_summary_html_respects_max_links_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GITHUB_TOKEN", "gh-token")
+    monkeypatch.setenv("GOOGLE_API_KEY", "google-key")
+    monkeypatch.setenv("GITHUB_USERNAME", "iloveitaly")
+    monkeypatch.setenv("GITHUB_MAX_LINKS", "2")
+
+    activity = GitHubActivity(
+        new_repos=[
+            _make_github_repo("alpha", "2026-01-01T10:00:00Z"),
+            _make_github_repo("gamma", "2026-01-03T10:00:00Z"),
+        ],
+        releases=[
+            _make_github_release("beta", "v1.0.0", "2026-01-02T10:00:00Z"),
+        ],
+    )
+    captured_activities: list[GitHubActivity] = []
+
+    monkeypatch.setattr(
+        listmonk_newsletter,
+        "fetch_github_activity",
+        lambda _username, _last_checked: activity,
+    )
+
+    def _fake_prompt(act: GitHubActivity, _username: str) -> str:
+        captured_activities.append(act)
+        return "prompt"
+
+    monkeypatch.setattr(listmonk_newsletter, "generate_summary_prompt", _fake_prompt)
+    monkeypatch.setattr(
+        listmonk_newsletter,
+        "summarize_with_gemini",
+        lambda _prompt: (
+            "## New Projects\n\n* [alpha](https://github.com/iloveitaly/alpha)"
+        ),
+    )
+
+    html, checkpoint = listmonk_newsletter.build_github_summary_html(
+        NewsletterState(last_github_checked="2025-12-31T00:00:00Z")
+    )
+
+    assert html is not None
+    assert "alpha@TrackLink" in html
+    assert len(captured_activities) == 1
+    assert [repo.name for repo in captured_activities[0].new_repos] == ["alpha"]
+    assert [release.repo for release in captured_activities[0].releases] == ["beta"]
+    assert checkpoint is not None
+    assert Instant.parse_iso(checkpoint) == Instant.parse_iso("2026-01-02T10:00:00Z")

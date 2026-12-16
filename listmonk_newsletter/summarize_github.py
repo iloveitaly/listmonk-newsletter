@@ -74,6 +74,15 @@ class GitHubActivity(BaseModel):
     new_repos: list[GitHubRepo] = Field(default_factory=list)
 
 
+class GitHubActivityEvent(BaseModel):
+    timestamp_iso: str
+    repo_url: str
+    item_kind: int
+    item_key: str
+    repo: GitHubRepo | None = None
+    release: GitHubRelease | None = None
+
+
 _REPO_LIST_ADAPTER = TypeAdapter(list[GitHubRepoPayload])
 _RELEASE_LIST_ADAPTER = TypeAdapter(list[GitHubReleasePayload])
 
@@ -231,9 +240,10 @@ def fetch_contributed_repos(
 
     log.info("fetching repos with user commits", username=username)
     last_checked_date = last_checked.format_iso().split("T")[0]
+    # inclusive date search avoids missing same-day commits after a mid-day watermark; releases filter by exact timestamp
     search_url = (
         f"{GITHUB_API_BASE_URL}/search/commits"
-        f"?q=author:{username}+committer-date:>{last_checked_date}"
+        f"?q=author:{username}+committer-date:>={last_checked_date}"
         f"&per_page={REPOS_PER_PAGE}"
     )
 
@@ -351,10 +361,99 @@ def fetch_github_activity(username: str, last_checked: str) -> GitHubActivity:
     return activity
 
 
+def _collect_activity_events(activity: GitHubActivity) -> list[GitHubActivityEvent]:
+    events: list[GitHubActivityEvent] = [
+        GitHubActivityEvent(
+            timestamp_iso=repo.created_at,
+            repo_url=repo.url,
+            item_kind=0,
+            item_key=repo.name,
+            repo=repo,
+        )
+        for repo in activity.new_repos
+    ]
+    events.extend(
+        GitHubActivityEvent(
+            timestamp_iso=release.date,
+            repo_url=release.repo_url,
+            item_kind=1,
+            item_key=release.tag,
+            release=release,
+        )
+        for release in activity.releases
+    )
+    events.sort(
+        key=lambda event: (
+            Instant.parse_iso(event.timestamp_iso),
+            event.item_kind,
+            event.repo_url,
+            event.item_key,
+        )
+    )
+    return events
+
+
+def limit_github_activity(
+    activity: GitHubActivity,
+    max_links: int,
+) -> tuple[GitHubActivity, Instant | None]:
+    """
+    Cap GitHub activity to max_links distinct repositories oldest-first and return a watermark when truncated.
+    """
+
+    assert max_links > 0
+
+    events = _collect_activity_events(activity)
+    if not events:
+        return activity, None
+
+    included_repo_urls: set[str] = set()
+    selected_repos: list[GitHubRepo] = []
+    selected_releases: list[GitHubRelease] = []
+    last_included_timestamp: Instant | None = None
+    truncated = False
+
+    for event in events:
+        if event.repo_url not in included_repo_urls:
+            if len(included_repo_urls) >= max_links:
+                truncated = True
+                break
+
+            included_repo_urls.add(event.repo_url)
+
+        if event.repo is not None:
+            selected_repos.append(event.repo)
+
+        if event.release is not None:
+            selected_releases.append(event.release)
+
+        last_included_timestamp = Instant.parse_iso(event.timestamp_iso)
+
+    limited = GitHubActivity(
+        releases=selected_releases,
+        new_repos=selected_repos,
+    )
+    if not truncated:
+        return limited, None
+
+    assert last_included_timestamp is not None
+    total_repos = len({event.repo_url for event in events})
+    log.info(
+        "github activity limited",
+        total_repos=total_repos,
+        included_repos=len(included_repo_urls),
+        max_links=max_links,
+        watermark=last_included_timestamp.format_iso(),
+    )
+    return limited, last_included_timestamp
+
+
 def filter_releases_for_new_repos(activity: GitHubActivity) -> GitHubActivity:
-    new_repo_names = {repo.name for repo in activity.new_repos}
+    new_repo_urls = {repo.url for repo in activity.new_repos}
     filtered_releases = [
-        release for release in activity.releases if release.repo not in new_repo_names
+        release
+        for release in activity.releases
+        if release.repo_url not in new_repo_urls
     ]
 
     removed = len(activity.releases) - len(filtered_releases)

@@ -21,6 +21,7 @@ from whenever import SYSTEM_TZ, Instant, ZonedDateTime
 from .readwise import (
     ReadwiseArticle,
     get_readwise_articles,
+    limit_readwise_articles,
 )
 from .state import (
     DATA_DIR,
@@ -34,6 +35,7 @@ from .subject_generation import build_subject_entry, generate_subject_line
 from .summarize_github import (
     fetch_github_activity,
     generate_summary_prompt,
+    limit_github_activity,
     summarize_with_gemini,
 )
 from .version import __version__
@@ -49,6 +51,8 @@ HTTP_TIMEOUT_SECONDS = 30.0
 MAX_RETRY_ATTEMPTS = 8
 FIRST_RUN_ENTRY_LIMIT = 5
 DEFAULT_SUMMARY_DAYS = 30
+DEFAULT_READWISE_MAX_LINKS = 5
+DEFAULT_GITHUB_MAX_LINKS = 8
 DEFAULT_LISTMONK_LIST_IDS = "1"
 TRACK_LINK_SUFFIX = "@TrackLink"
 
@@ -166,18 +170,31 @@ def build_github_summary_html(
 
     username = config("GITHUB_USERNAME")
     days = config("GITHUB_SUMMARY_DAYS", cast=int, default=DEFAULT_SUMMARY_DAYS)
+    max_links = config("GITHUB_MAX_LINKS", cast=int, default=DEFAULT_GITHUB_MAX_LINKS)
 
-    log.info("generating github summary", username=username, days=days)
+    log.info(
+        "generating github summary",
+        username=username,
+        days=days,
+        max_links=max_links,
+    )
 
     last_checked = read_last_github_checked(state, days)
     activity = fetch_github_activity(username, last_checked)
-    next_checkpoint = Instant.now().to_tz(SYSTEM_TZ).format_iso()
+    now_checkpoint = Instant.now().to_tz(SYSTEM_TZ).format_iso()
 
     if not activity.releases and not activity.new_repos:
         log.info("github summary skipped", reason="no_activity")
-        return None, next_checkpoint
+        return None, now_checkpoint
 
-    prompt = generate_summary_prompt(activity, username)
+    limited_activity, watermark = limit_github_activity(activity, max_links)
+    next_checkpoint = (
+        watermark.to_tz(SYSTEM_TZ).format_iso()
+        if watermark is not None
+        else now_checkpoint
+    )
+
+    prompt = generate_summary_prompt(limited_activity, username)
     summary_markdown = summarize_with_gemini(prompt)
     summary_html = append_track_link_to_html(markdown(summary_markdown))
 
@@ -207,7 +224,15 @@ def build_readwise_articles(
     summary_days = config(
         "READWISE_SUMMARY_DAYS", cast=int, default=DEFAULT_SUMMARY_DAYS
     )
-    log.info("fetching readwise articles", tag=readwise_tag, summary_days=summary_days)
+    max_links = config(
+        "READWISE_MAX_LINKS", cast=int, default=DEFAULT_READWISE_MAX_LINKS
+    )
+    log.info(
+        "fetching readwise articles",
+        tag=readwise_tag,
+        summary_days=summary_days,
+        max_links=max_links,
+    )
 
     last_checked = (
         Instant.parse_iso(state.last_readwise_checked).to_tz(SYSTEM_TZ)
@@ -225,8 +250,17 @@ def build_readwise_articles(
     if not articles:
         return articles, None
 
-    log.info("readwise articles fetched", count=len(articles))
-    return articles, Instant.now().to_tz(SYSTEM_TZ)
+    selected_articles, watermark = limit_readwise_articles(articles, max_links)
+    next_checkpoint = (
+        watermark if watermark is not None else Instant.now().to_tz(SYSTEM_TZ)
+    )
+
+    log.info(
+        "readwise articles fetched",
+        total=len(articles),
+        included=len(selected_articles),
+    )
+    return selected_articles, next_checkpoint
 
 
 def merge_processed_links(

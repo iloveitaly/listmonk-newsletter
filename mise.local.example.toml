@@ -36,6 +36,8 @@ SCHEDULE = "0 6 * * 1"
 GITHUB_TOKEN = ""
 GITHUB_USERNAME = ""
 GITHUB_SUMMARY_DAYS = "30"
+# optional: max distinct github repos/projects per newsletter (default: 8)
+GITHUB_MAX_LINKS = "8"
 GOOGLE_API_KEY = ""
 
 # optional: readwise reader integration
@@ -45,3 +47,5 @@ READWISE_API_TOKEN = ""
 READWISE_TAG = "newsletter"
 # optional: days to look back on first run (default: 30)
 READWISE_SUMMARY_DAYS = "30"
+# optional: max readwise links per newsletter (default: 5)
+READWISE_MAX_LINKS = "5"
