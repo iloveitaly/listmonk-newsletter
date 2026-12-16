@@ -1,7 +1,6 @@
 from pathlib import Path
 
 import click
-import funcy as f
 import httpx
 from decouple import config
 from jinja2 import Template
@@ -81,14 +80,9 @@ _RELEASE_LIST_ADAPTER = TypeAdapter(list[GitHubReleasePayload])
 
 def get_headers() -> dict[str, str]:
     token = config("GITHUB_TOKEN", default=None)
-    headers = f.compact(
-        {
-            "Accept": GITHUB_ACCEPT_HEADER,
-            "Authorization": f"token {token}" if token else None,
-        }
-    )
-    # funcy.compact returns a union of collection types in pyright without stubs
-    assert isinstance(headers, dict)
+    headers: dict[str, str] = {"Accept": GITHUB_ACCEPT_HEADER}
+    if token is not None and token:
+        headers["Authorization"] = f"token {token}"
     return headers
 
 
@@ -104,7 +98,7 @@ def summarize_with_gemini(prompt: str) -> str:
     """
 
     api_key = config("GOOGLE_API_KEY", default=None)
-    if not api_key:
+    if api_key is None or not api_key:
         raise RuntimeError("GOOGLE_API_KEY must be set when using --summarize")
 
     model_name = config("GEMINI_MODEL", default=DEFAULT_GEMINI_MODEL)
@@ -174,7 +168,7 @@ def _fetch_repo_releases_since(
         reached_cutoff = False
         for release in page_releases:
             # draft releases have no published_at timestamp
-            if not release.published_at:
+            if release.published_at is None or not release.published_at:
                 continue
 
             release_date = Instant.parse_iso(release.published_at)
@@ -450,6 +444,7 @@ Below is the GitHub activity data to summarize.
 """
     template = Template(template_str)
     prompt = template.render(activity=filtered_activity, username=username)
+    assert isinstance(prompt, str)
 
     log.debug("summary prompt generated")
     return prompt
@@ -476,14 +471,14 @@ def main(
 
     if summarize:
         summary = summarize_with_gemini(prompt)
-        if output_file:
+        if output_file is not None and output_file:
             Path(output_file).write_text(summary, encoding="utf-8")
             return
 
         click.echo(summary)
         return
 
-    if output_file:
+    if output_file is not None and output_file:
         Path(output_file).write_text(prompt, encoding="utf-8")
         return
 

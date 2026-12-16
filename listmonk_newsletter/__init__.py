@@ -132,12 +132,13 @@ def append_track_link_to_html(html: str) -> str:
         anchor.set("href", f"{href}{TRACK_LINK_SUFFIX}")
 
     rendered = lxml_html.tostring(wrapper, encoding="unicode")
+    assert isinstance(rendered, str)
     # strip the synthetic <div>...</div> wrapper added for fragment parsing
-    return rendered.removeprefix("<div>").removesuffix("</div>")
+    return str(rendered).removeprefix("<div>").removesuffix("</div>")
 
 
 def read_last_github_checked(state: NewsletterState, default_days: int) -> str:
-    if state.last_github_checked:
+    if state.last_github_checked is not None and state.last_github_checked:
         return state.last_github_checked
 
     log.info("github last checked missing", default_days=default_days)
@@ -150,7 +151,12 @@ def build_github_summary_html(
     github_token = config("GITHUB_TOKEN", default=None)
     google_api_key = config("GOOGLE_API_KEY", default=None)
 
-    if not github_token or not google_api_key:
+    if (
+        github_token is None
+        or not github_token
+        or google_api_key is None
+        or not google_api_key
+    ):
         log.info(
             "github summary skipped",
             github_token_present=github_token is not None,
@@ -185,7 +191,12 @@ def build_readwise_articles(
     readwise_token = config("READWISE_API_TOKEN", default=None)
     readwise_tag = config("READWISE_TAG", default=None)
 
-    if not readwise_token or not readwise_tag:
+    if (
+        readwise_token is None
+        or not readwise_token
+        or readwise_tag is None
+        or not readwise_tag
+    ):
         log.error(
             "no token or tag, readwise articles skipped",
             readwise_token_present=readwise_token is not None,
@@ -200,7 +211,7 @@ def build_readwise_articles(
 
     last_checked = (
         Instant.parse_iso(state.last_readwise_checked).to_tz(SYSTEM_TZ)
-        if state.last_readwise_checked
+        if state.last_readwise_checked is not None and state.last_readwise_checked
         else None
     )
 
@@ -243,7 +254,9 @@ def get_og_image(url: str) -> str | None:
     if og_image is None:
         return None
 
-    return og_image.get("content")
+    content = og_image.get("content")
+    assert content is None or isinstance(content, str)
+    return content
 
 
 def attach_og_image(entry: feedparser.FeedParserDict) -> feedparser.FeedParserDict:
@@ -262,7 +275,11 @@ def attach_og_image(entry: feedparser.FeedParserDict) -> feedparser.FeedParserDi
 def create_campaign(title: str, body: str) -> int:
     listmonk_send_at = config("LISTMONK_SEND_AT", cast=str, default=None)
     listmonk_template = config("LISTMONK_TEMPLATE", cast=int, default=None)
-    send_at = parse_send_at_utc(listmonk_send_at) if listmonk_send_at else None
+    send_at = (
+        parse_send_at_utc(listmonk_send_at)
+        if listmonk_send_at is not None and listmonk_send_at
+        else None
+    )
 
     # https://listmonk.app/docs/apis/campaigns/#post-apicampaigns
     json_data = {
@@ -288,7 +305,9 @@ def create_campaign(title: str, body: str) -> int:
     )
     response.raise_for_status()
 
-    return response.json()["data"]["id"]
+    campaign_id = response.json()["data"]["id"]
+    assert isinstance(campaign_id, int)
+    return campaign_id
 
 
 @retry(
@@ -419,7 +438,8 @@ def generate_campaign(
     listmonk_title = config("LISTMONK_TITLE", cast=str)
 
     log.info("pulling feed", feed_url=rss_url)
-    feed: feedparser.FeedParserDict = feedparser.parse(rss_url)
+    feed = feedparser.parse(rss_url)
+    assert isinstance(feed, feedparser.FeedParserDict)
 
     # feedparser reports parse errors via bozo_exception instead of raising
     if "bozo_exception" in feed:
