@@ -393,6 +393,15 @@ def _collect_activity_events(activity: GitHubActivity) -> list[GitHubActivityEve
     return events
 
 
+def count_distinct_repos(activity: GitHubActivity) -> int:
+    return len(
+        {
+            *(repo.url for repo in activity.new_repos),
+            *(release.repo_url for release in activity.releases),
+        }
+    )
+
+
 def limit_github_activity(
     activity: GitHubActivity,
     max_links: int,

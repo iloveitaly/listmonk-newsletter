@@ -496,13 +496,39 @@ def test_build_readwise_articles_respects_max_links_config(
         lambda **_: sample_articles,
     )
 
-    articles, checkpoint = listmonk_newsletter.build_readwise_articles(
+    result = listmonk_newsletter.build_readwise_articles(
         NewsletterState(last_readwise_checked="2025-12-31T00:00:00Z")
     )
 
-    assert [article.id for article in articles] == ["art-1", "art-2"]
-    assert checkpoint is not None
-    assert checkpoint.to_instant() == Instant.parse_iso("2026-01-02T12:00:00Z")
+    assert [article.id for article in result.articles] == ["art-1", "art-2"]
+    assert result.included_count == 2
+    assert result.total_count == 3
+    assert result.remaining_count == 1
+    assert result.checkpoint is not None
+    assert result.checkpoint.to_instant() == Instant.parse_iso("2026-01-02T12:00:00Z")
+
+
+def test_build_readwise_articles_advances_checkpoint_on_zero_matches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("READWISE_API_TOKEN", "test-token")
+    monkeypatch.setenv("READWISE_TAG", "newsletter")
+    monkeypatch.setattr(
+        listmonk_newsletter,
+        "get_readwise_articles",
+        lambda **_: [],
+    )
+
+    previous_cutoff = Instant.parse_iso("2025-12-31T00:00:00Z")
+    result = listmonk_newsletter.build_readwise_articles(
+        NewsletterState(last_readwise_checked=previous_cutoff.format_iso())
+    )
+
+    assert result.articles == []
+    assert result.included_count == 0
+    assert result.remaining_count == 0
+    assert result.checkpoint is not None
+    assert result.checkpoint.to_instant() > previous_cutoff
 
 
 def test_build_github_summary_html_respects_max_links_config(
@@ -543,14 +569,72 @@ def test_build_github_summary_html_respects_max_links_config(
         ),
     )
 
-    html, checkpoint = listmonk_newsletter.build_github_summary_html(
+    result = listmonk_newsletter.build_github_summary_html(
         NewsletterState(last_github_checked="2025-12-31T00:00:00Z")
     )
 
-    assert html is not None
-    assert "alpha@TrackLink" in html
+    assert result.html is not None
+    assert "alpha@TrackLink" in result.html
+    assert result.included_count == 2
+    assert result.total_count == 3
+    assert result.remaining_count == 1
     assert len(captured_activities) == 1
     assert [repo.name for repo in captured_activities[0].new_repos] == ["alpha"]
     assert [release.repo for release in captured_activities[0].releases] == ["beta"]
-    assert checkpoint is not None
-    assert Instant.parse_iso(checkpoint) == Instant.parse_iso("2026-01-02T10:00:00Z")
+    assert result.checkpoint is not None
+    assert Instant.parse_iso(result.checkpoint) == Instant.parse_iso(
+        "2026-01-02T10:00:00Z"
+    )
+
+
+def test_format_dry_run_summary(tmp_path: Path) -> None:
+    readwise_checkpoint = Instant.parse_iso("2026-01-05T12:00:00Z").to_tz(SYSTEM_TZ)
+    github_result = listmonk_newsletter.GitHubSummaryResult(
+        html="<p>summary</p>",
+        checkpoint="2026-01-08T10:00:00Z",
+        included_count=8,
+        total_count=12,
+    )
+    readwise_result = listmonk_newsletter.ReadwiseDigestResult(
+        articles=[
+            ReadwiseArticle(
+                id="art-1",
+                url="https://example.com/1",
+                title="Title 1",
+                reading_progress=1.0,
+                updated_at="2026-01-05T12:00:00Z",
+            )
+        ],
+        checkpoint=readwise_checkpoint,
+        total_count=6,
+    )
+
+    output = listmonk_newsletter.format_dry_run_summary(
+        subject_line="Latest Post",
+        target_path=tmp_path / "preview.html",
+        github_result=github_result,
+        readwise_result=readwise_result,
+    )
+
+    assert "Subject: Latest Post" in output
+    assert (
+        "GitHub: 8 included (4 remaining), next checkpoint: 2026-01-08T10:00:00Z"
+        in output
+    )
+    assert (
+        f"Readwise: 1 included (5 remaining), next checkpoint: {readwise_checkpoint.format_iso()}"
+        in output
+    )
+
+    empty_output = listmonk_newsletter.format_dry_run_summary(
+        subject_line="Latest Post",
+        target_path=tmp_path / "preview.html",
+        github_result=listmonk_newsletter.GitHubSummaryResult(),
+        readwise_result=listmonk_newsletter.ReadwiseDigestResult(),
+    )
+    assert (
+        "GitHub: 0 included (0 remaining), next checkpoint: unchanged" in empty_output
+    )
+    assert (
+        "Readwise: 0 included (0 remaining), next checkpoint: unchanged" in empty_output
+    )

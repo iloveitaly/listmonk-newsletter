@@ -14,6 +14,7 @@ from decouple import Csv, config
 from lxml import etree
 from lxml import html as lxml_html
 from markdown import markdown
+from pydantic import BaseModel, ConfigDict, Field
 from structlog_config import configure_logger
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 from whenever import SYSTEM_TZ, Instant, ZonedDateTime
@@ -33,6 +34,7 @@ from .state import (
 )
 from .subject_generation import build_subject_entry, generate_subject_line
 from .summarize_github import (
+    count_distinct_repos,
     fetch_github_activity,
     generate_summary_prompt,
     limit_github_activity,
@@ -55,6 +57,33 @@ DEFAULT_READWISE_MAX_LINKS = 5
 DEFAULT_GITHUB_MAX_LINKS = 8
 DEFAULT_LISTMONK_LIST_IDS = "1"
 TRACK_LINK_SUFFIX = "@TrackLink"
+
+
+class GitHubSummaryResult(BaseModel):
+    html: str | None = None
+    checkpoint: str | None = None
+    included_count: int = 0
+    total_count: int = 0
+
+    @property
+    def remaining_count(self) -> int:
+        return self.total_count - self.included_count
+
+
+class ReadwiseDigestResult(BaseModel):
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    articles: list[ReadwiseArticle] = Field(default_factory=list)
+    checkpoint: ZonedDateTime | None = None
+    total_count: int = 0
+
+    @property
+    def included_count(self) -> int:
+        return len(self.articles)
+
+    @property
+    def remaining_count(self) -> int:
+        return self.total_count - self.included_count
 
 
 def get_listmonk_url() -> str:
@@ -151,7 +180,7 @@ def read_last_github_checked(state: NewsletterState, default_days: int) -> str:
 
 def build_github_summary_html(
     state: NewsletterState,
-) -> tuple[str | None, str | None]:
+) -> GitHubSummaryResult:
     github_token = config("GITHUB_TOKEN", default=None)
     google_api_key = config("GOOGLE_API_KEY", default=None)
 
@@ -166,7 +195,7 @@ def build_github_summary_html(
             github_token_present=github_token is not None,
             google_api_key_present=google_api_key is not None,
         )
-        return None, None
+        return GitHubSummaryResult()
 
     username = config("GITHUB_USERNAME")
     days = config("GITHUB_SUMMARY_DAYS", cast=int, default=DEFAULT_SUMMARY_DAYS)
@@ -185,9 +214,11 @@ def build_github_summary_html(
 
     if not activity.releases and not activity.new_repos:
         log.info("github summary skipped", reason="no_activity")
-        return None, now_checkpoint
+        return GitHubSummaryResult(checkpoint=now_checkpoint)
 
+    total_repos = count_distinct_repos(activity)
     limited_activity, watermark = limit_github_activity(activity, max_links)
+    included_repos = count_distinct_repos(limited_activity)
     next_checkpoint = (
         watermark.to_tz(SYSTEM_TZ).format_iso()
         if watermark is not None
@@ -199,12 +230,17 @@ def build_github_summary_html(
     summary_html = append_track_link_to_html(markdown(summary_markdown))
 
     log.info("github summary generated")
-    return summary_html, next_checkpoint
+    return GitHubSummaryResult(
+        html=summary_html,
+        checkpoint=next_checkpoint,
+        included_count=included_repos,
+        total_count=total_repos,
+    )
 
 
 def build_readwise_articles(
     state: NewsletterState,
-) -> tuple[list[ReadwiseArticle], ZonedDateTime | None]:
+) -> ReadwiseDigestResult:
     readwise_token = config("READWISE_API_TOKEN", default=None)
     readwise_tag = config("READWISE_TAG", default=None)
 
@@ -219,7 +255,7 @@ def build_readwise_articles(
             readwise_token_present=readwise_token is not None,
             readwise_tag_present=readwise_tag is not None,
         )
-        return [], None
+        return ReadwiseDigestResult()
 
     summary_days = config(
         "READWISE_SUMMARY_DAYS", cast=int, default=DEFAULT_SUMMARY_DAYS
@@ -246,21 +282,25 @@ def build_readwise_articles(
         since=last_checked,
         lookback_days=summary_days,
     )
+    now_checkpoint = Instant.now().to_tz(SYSTEM_TZ)
 
     if not articles:
-        return articles, None
+        log.info("readwise articles empty, advancing checkpoint")
+        return ReadwiseDigestResult(checkpoint=now_checkpoint)
 
     selected_articles, watermark = limit_readwise_articles(articles, max_links)
-    next_checkpoint = (
-        watermark if watermark is not None else Instant.now().to_tz(SYSTEM_TZ)
-    )
+    next_checkpoint = watermark if watermark is not None else now_checkpoint
 
     log.info(
         "readwise articles fetched",
         total=len(articles),
         included=len(selected_articles),
     )
-    return selected_articles, next_checkpoint
+    return ReadwiseDigestResult(
+        articles=selected_articles,
+        checkpoint=next_checkpoint,
+        total_count=len(articles),
+    )
 
 
 def merge_processed_links(
@@ -460,6 +500,36 @@ def persist_campaign_state(
     save_state(updated_state, state_path)
 
 
+def format_dry_run_summary(
+    subject_line: str,
+    target_path: Path,
+    github_result: GitHubSummaryResult,
+    readwise_result: ReadwiseDigestResult,
+) -> str:
+    readwise_checkpoint = (
+        readwise_result.checkpoint.format_iso()
+        if readwise_result.checkpoint is not None
+        else "unchanged"
+    )
+    github_checkpoint = github_result.checkpoint or "unchanged"
+
+    lines = [
+        f"Subject: {subject_line}",
+        f"Preview written to: {target_path}",
+        (
+            f"GitHub: {github_result.included_count} included"
+            f" ({github_result.remaining_count} remaining),"
+            f" next checkpoint: {github_checkpoint}"
+        ),
+        (
+            f"Readwise: {readwise_result.included_count} included"
+            f" ({readwise_result.remaining_count} remaining),"
+            f" next checkpoint: {readwise_checkpoint}"
+        ),
+    ]
+    return "\n".join(lines)
+
+
 def generate_campaign(
     dry_run: bool = False,
     output_path: Path | None = None,
@@ -505,21 +575,37 @@ def generate_campaign(
 
     log.info("new entries found", count=len(new_entries))
 
-    github_summary_html, github_checkpoint = build_github_summary_html(state)
-    readwise_articles, readwise_checkpoint = build_readwise_articles(state)
+    github_result = build_github_summary_html(state)
+    readwise_result = build_readwise_articles(state)
 
     subject_line = build_campaign_subject(
-        listmonk_title, new_entries, github_summary_html
+        listmonk_title, new_entries, github_result.html
     )
-    content = render_email_content(new_entries, github_summary_html, readwise_articles)
+    content = render_email_content(
+        new_entries, github_result.html, readwise_result.articles
+    )
 
     if dry_run:
         target_path = output_path or DEFAULT_PREVIEW_PATH
         target_path.parent.mkdir(parents=True, exist_ok=True)
         target_path.write_text(content, encoding="utf-8")
-        log.info("dry run preview written", subject=subject_line, path=target_path)
-        click.echo(f"Subject: {subject_line}")
-        click.echo(f"Preview written to: {target_path}")
+        log.info(
+            "dry run preview written",
+            subject=subject_line,
+            path=target_path,
+            github_included=github_result.included_count,
+            github_remaining=github_result.remaining_count,
+            readwise_included=readwise_result.included_count,
+            readwise_remaining=readwise_result.remaining_count,
+        )
+        click.echo(
+            format_dry_run_summary(
+                subject_line=subject_line,
+                target_path=target_path,
+                github_result=github_result,
+                readwise_result=readwise_result,
+            )
+        )
         return
 
     campaign_id = create_campaign(subject_line, content)
@@ -535,8 +621,8 @@ def generate_campaign(
         first_run=first_run,
         all_entry_links=all_entry_links,
         new_entries=new_entries,
-        github_checkpoint=github_checkpoint,
-        readwise_checkpoint=readwise_checkpoint,
+        github_checkpoint=github_result.checkpoint,
+        readwise_checkpoint=readwise_result.checkpoint,
     )
 
 
