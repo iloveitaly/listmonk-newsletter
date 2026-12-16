@@ -73,7 +73,7 @@ def should_retry_readwise_error(exc: BaseException) -> bool:
 
 def get_last_readwise_check() -> ZonedDateTime | None:
     stored = load_state().last_readwise_checked
-    if not stored:
+    if stored is None or not stored:
         return None
 
     return Instant.parse_iso(stored).to_tz(SYSTEM_TZ)
@@ -146,7 +146,7 @@ def parse_readwise_article(
         )
         return None
 
-    if not doc.notes:
+    if doc.notes is None or not doc.notes:
         log.warning(
             "article missing notes, using summary instead",
             article_id=doc.id,
@@ -192,7 +192,7 @@ def get_readwise_articles(
             articles.append(article)
 
         page_cursor = page.nextPageCursor
-        if not page_cursor:
+        if page_cursor is None or not page_cursor:
             break
 
     log.info("fetched readwise articles", count=len(articles))
@@ -214,14 +214,14 @@ def cli(token: str | None, tag: str | None, summary_days: int) -> None:
     readwise_token = token or config("READWISE_API_TOKEN", default=None)
     readwise_tag = tag or config("READWISE_TAG", default=None)
 
-    if not readwise_token:
+    if readwise_token is None or not readwise_token:
         click.echo(
             "Error: READWISE_API_TOKEN not set. Either pass --token or set environment variable.",
             err=True,
         )
         return
 
-    if not readwise_tag:
+    if readwise_tag is None or not readwise_tag:
         click.echo(
             "Error: READWISE_TAG not set. Either pass --tag or set environment variable.",
             err=True,

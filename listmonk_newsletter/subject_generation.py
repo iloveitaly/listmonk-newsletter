@@ -55,7 +55,7 @@ def format_entries_for_prompt(entries: list[SubjectEntry]) -> str:
 
 
 def format_additional_context(additional_context: str | None) -> str:
-    if not additional_context:
+    if additional_context is None or not additional_context:
         return "- No additional context provided."
 
     return additional_context.strip()
@@ -133,7 +133,7 @@ def main(
     newsletter_title: str | None,
 ) -> None:
     rss = rss_url or config("RSS_URL", default=None)
-    if not rss:
+    if rss is None or not rss:
         raise click.UsageError("Provide --rss-url or set RSS_URL")
 
     title = newsletter_title or config("LISTMONK_TITLE", default="Newsletter")

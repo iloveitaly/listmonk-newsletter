@@ -44,6 +44,8 @@ coverage.xml
 # Environments
 .env
 .envrc
+mise.local.toml
+mise.*.local.toml
 .venv
 env/
 venv/

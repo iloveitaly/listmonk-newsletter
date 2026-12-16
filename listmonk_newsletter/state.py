@@ -28,7 +28,7 @@ def _read_optional_text(path: Path) -> str | None:
 
 def _load_legacy_state(data_dir: Path) -> NewsletterState:
     links_text = _read_optional_text(data_dir / LEGACY_FEED_LINKS_FILENAME)
-    processed_links = links_text.splitlines() if links_text else []
+    processed_links = links_text.splitlines() if links_text is not None else []
 
     return NewsletterState(
         processed_links=processed_links,

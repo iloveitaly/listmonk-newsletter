@@ -4,6 +4,8 @@ name = "listmonk-newsletter"
 version = "0.1.0"
 description = "Generate a newsletter digest from an rss feed and send it to a listmonk instance"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 keywords = ["listmonk", "newsletter", "rss", "feed", "auto-release"]
 urls = { "Repository" = "https://github.com/iloveitaly/listmonk-newsletter" }
 requires-python = ">=3.14"
@@ -11,6 +13,7 @@ classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
 ]
 dependencies = [
     "apscheduler>=3.11.3",
@@ -25,6 +28,7 @@ dependencies = [
     "jinja2>=3.1.6",
     "lxml>=6.2.1",
     "markdown>=3.11.4",
+    "pydantic>=2.14.4",
     "pydantic-ai-slim[google]>=2.77.0",
     "python-decouple-typed>=3.11.0",
     "structlog-config>=0.15.0",
@@ -37,7 +41,8 @@ dependencies = [
 listmonk-newsletter = "listmonk_newsletter:cli"
 
 [build-system]
-requires = ["uv_build>=0.12.4,<0.14.0"]
+# Upper bound tracks the next uv minor. Bump it when a new minor is released.
+requires = ["uv_build>=0.13.15,<0.14"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
@@ -51,17 +56,15 @@ dev = [
     "coverage>=7.18.0",
     "ipdb>=0.13.13",
     "lxml-stubs>=0.5.1",
-    "pyright[nodejs]>=1.1.414",
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
-    "ruff>=0.17.6",
+    "ruff>=0.17.7",
+    "ty>=1.4.0",
 ]
 
-[tool.pyright]
-exclude = ["examples/", "playground/", "playground.py", "tmp/", ".venv/", "tests/"]
-
-[tool.pytest.ini_options]
-addopts = "--cov --cov-report=term-missing --cov-report=html:tmp/htmlcov"
+[tool.pytest]
+addopts = ["--cov", "--cov-report=term-missing", "--cov-report=html:tmp/htmlcov"]
+testpaths = ["tests"]
 
 [tool.coverage.run]
 plugins = ["covdefaults"]
