@@ -15,6 +15,7 @@ LEGACY_READWISE_CHECKED_FILENAME = "last_readwise_checked.txt"
 class NewsletterState(BaseModel):
     processed_links: list[str] = Field(default_factory=list)
     last_github_checked: str | None = None
+    github_repo_checkpoints: dict[str, str] = Field(default_factory=dict)
     last_readwise_checked: str | None = None
 
 

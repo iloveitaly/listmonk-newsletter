@@ -416,60 +416,126 @@ def _make_github_release(
     )
 
 
-def test_limit_github_activity_distinct_repos_and_drain() -> None:
+def test_fetch_repo_releases_skips_prereleases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = (
+        b"["
+        b'{"tag_name":"v2.0.0-rc1","html_url":"https://github.com/u/r/releases/v2.0.0-rc1",'
+        b'"published_at":"2026-01-12T00:00:00Z","prerelease":true},'
+        b'{"tag_name":"v1.5.0","html_url":"https://github.com/u/r/releases/v1.5.0",'
+        b'"published_at":"2026-01-11T00:00:00Z","prerelease":false},'
+        b'{"tag_name":"v1.4.0-beta1","html_url":"https://github.com/u/r/releases/v1.4.0-beta1",'
+        b'"published_at":"2026-01-10T00:00:00Z","prerelease":true},'
+        b'{"tag_name":"v1.3.0","html_url":"https://github.com/u/r/releases/v1.3.0",'
+        b'"published_at":"2026-01-09T00:00:00Z","prerelease":false}'
+        b"]"
+    )
+    monkeypatch.setattr(summarize_github, "github_api_get_bytes", lambda _url: payload)
+
+    cutoff = Instant.parse_iso("2026-01-10T00:00:00Z")
+    releases = summarize_github._fetch_repo_releases_since("u/r", cutoff)
+
+    assert [release.tag_name for release in releases] == ["v1.5.0"]
+
+
+def test_limit_github_activity_consolidates_repo_releases_and_drains() -> None:
     all_new_repos = [
         _make_github_repo("repo-1", "2026-01-01T10:00:00Z"),
         _make_github_repo("repo-4", "2026-01-06T10:00:00Z"),
     ]
     all_releases = [
-        # initial release on repo-1 before cutoff should stay absorbed into repo-1
         _make_github_release("repo-1", "v0.1.0", "2026-01-02T10:00:00Z"),
         _make_github_release("repo-2", "v1.0.0", "2026-01-03T10:00:00Z"),
-        # multiple releases of repo-2 before cutoff consolidate into one distinct repo
         _make_github_release("repo-2", "v1.1.0", "2026-01-04T10:00:00Z"),
         _make_github_release("repo-3", "v2.0.0", "2026-01-05T10:00:00Z"),
-        # release of repo-2 occurring after the 3-repo cutoff should wait for next run
+        # newer release on repo-2 must be consolidated into issue 1 instead of publishing stale v1.0/v1.1 alone
         _make_github_release("repo-2", "v1.2.0", "2026-01-07T10:00:00Z"),
         _make_github_release("repo-5", "v0.5.0", "2026-01-08T10:00:00Z", owner="other"),
     ]
 
-    first_activity = GitHubActivity(releases=all_releases, new_repos=all_new_repos)
-    limited, watermark = summarize_github.limit_github_activity(
-        first_activity, max_links=3
-    )
+    floor = Instant.parse_iso("2025-12-31T00:00:00Z")
 
-    assert [repo.name for repo in limited.new_repos] == ["repo-1"]
-    assert [(release.repo, release.tag) for release in limited.releases] == [
+    def _filter_pending(
+        new_repos: list[GitHubRepo],
+        releases: list[GitHubRelease],
+        repo_checkpoints: dict[str, str],
+    ) -> GitHubActivity:
+        parsed = {url: Instant.parse_iso(ts) for url, ts in repo_checkpoints.items()}
+        return GitHubActivity(
+            new_repos=[
+                repo
+                for repo in new_repos
+                if Instant.parse_iso(repo.created_at)
+                > max(floor, parsed.get(repo.url, floor))
+            ],
+            releases=[
+                release
+                for release in releases
+                if Instant.parse_iso(release.date)
+                > max(floor, parsed.get(release.repo_url, floor))
+            ],
+        )
+
+    # Issue 1: picks 2 oldest repos (repo-1, repo-2) and consolidates all pending releases of repo-2 up to v1.2.0
+    first_limited = summarize_github.limit_github_activity(
+        _filter_pending(all_new_repos, all_releases, {}), max_links=2
+    )
+    assert first_limited.truncated is True
+    assert first_limited.included_repos == 2
+    assert first_limited.total_repos == 5
+    assert [repo.name for repo in first_limited.activity.new_repos] == ["repo-1"]
+    assert [
+        (release.repo, release.tag) for release in first_limited.activity.releases
+    ] == [
         ("repo-1", "v0.1.0"),
         ("repo-2", "v1.0.0"),
         ("repo-2", "v1.1.0"),
-        ("repo-3", "v2.0.0"),
-    ]
-    assert watermark == Instant.parse_iso("2026-01-05T10:00:00Z")
-
-    # next run fetches items strictly after the watermark
-    remaining_activity = GitHubActivity(
-        new_repos=[
-            repo
-            for repo in all_new_repos
-            if Instant.parse_iso(repo.created_at) > watermark
-        ],
-        releases=[
-            release
-            for release in all_releases
-            if Instant.parse_iso(release.date) > watermark
-        ],
-    )
-    second_limited, second_watermark = summarize_github.limit_github_activity(
-        remaining_activity, max_links=3
-    )
-
-    assert [repo.name for repo in second_limited.new_repos] == ["repo-4"]
-    assert [(release.repo, release.tag) for release in second_limited.releases] == [
         ("repo-2", "v1.2.0"),
-        ("repo-5", "v0.5.0"),
     ]
-    assert second_watermark is None
+    checkpoints = dict(first_limited.included_repo_checkpoints)
+    assert Instant.parse_iso(
+        checkpoints["https://github.com/iloveitaly/repo-1"]
+    ) == Instant.parse_iso("2026-01-02T10:00:00Z")
+    assert Instant.parse_iso(
+        checkpoints["https://github.com/iloveitaly/repo-2"]
+    ) == Instant.parse_iso("2026-01-07T10:00:00Z")
+
+    # Mid-drain: repo-1 ships a brand-new release after its checkpoint, and deferred repo-3 ships v2.1.0
+    all_releases.extend(
+        [
+            _make_github_release("repo-1", "v0.2.0", "2026-01-09T10:00:00Z"),
+            _make_github_release("repo-3", "v2.1.0", "2026-01-10T10:00:00Z"),
+        ]
+    )
+
+    # Issue 2: picks repo-3 (with v2.0.0 + v2.1.0 consolidated) and deferred new repo-4
+    second_limited = summarize_github.limit_github_activity(
+        _filter_pending(all_new_repos, all_releases, checkpoints), max_links=2
+    )
+    assert second_limited.truncated is True
+    assert [repo.name for repo in second_limited.activity.new_repos] == ["repo-4"]
+    assert [
+        (release.repo, release.tag) for release in second_limited.activity.releases
+    ] == [
+        ("repo-3", "v2.0.0"),
+        ("repo-3", "v2.1.0"),
+    ]
+    checkpoints.update(second_limited.included_repo_checkpoints)
+
+    # Issue 3: drains remaining repo-5 and repo-1's new v0.2.0 release, clearing checkpoints
+    third_limited = summarize_github.limit_github_activity(
+        _filter_pending(all_new_repos, all_releases, checkpoints), max_links=2
+    )
+    assert third_limited.truncated is False
+    assert third_limited.included_repo_checkpoints == {}
+    assert third_limited.activity.new_repos == []
+    assert [
+        (release.repo, release.tag) for release in third_limited.activity.releases
+    ] == [
+        ("repo-5", "v0.5.0"),
+        ("repo-1", "v0.2.0"),
+    ]
 
 
 def test_build_readwise_articles_respects_max_links_config(
@@ -553,7 +619,7 @@ def test_build_github_summary_html_respects_max_links_config(
     monkeypatch.setattr(
         listmonk_newsletter,
         "fetch_github_activity",
-        lambda _username, _last_checked: activity,
+        lambda _username, _last_checked, _repo_checkpoints=None: activity,
     )
 
     def _fake_prompt(act: GitHubActivity, _username: str) -> str:
@@ -581,17 +647,72 @@ def test_build_github_summary_html_respects_max_links_config(
     assert len(captured_activities) == 1
     assert [repo.name for repo in captured_activities[0].new_repos] == ["alpha"]
     assert [release.repo for release in captured_activities[0].releases] == ["beta"]
-    assert result.checkpoint is not None
-    assert Instant.parse_iso(result.checkpoint) == Instant.parse_iso(
-        "2026-01-02T10:00:00Z"
+    assert result.checkpoint == "2025-12-31T00:00:00Z"
+    assert result.repo_checkpoints is not None
+    assert set(result.repo_checkpoints.keys()) == {
+        "https://github.com/iloveitaly/alpha",
+        "https://github.com/iloveitaly/beta",
+    }
+    assert Instant.parse_iso(
+        result.repo_checkpoints["https://github.com/iloveitaly/alpha"]
+    ) == Instant.parse_iso("2026-01-01T10:00:00Z")
+    assert Instant.parse_iso(
+        result.repo_checkpoints["https://github.com/iloveitaly/beta"]
+    ) == Instant.parse_iso("2026-01-02T10:00:00Z")
+
+
+def test_persist_campaign_state_updates_and_clears_github_repo_checkpoints(
+    tmp_path: Path,
+) -> None:
+    state_path = tmp_path / "state.json"
+    initial = NewsletterState(
+        processed_links=["https://example.com/1"],
+        last_github_checked="2025-12-31T00:00:00Z",
     )
+    entries = [feedparser.FeedParserDict({"link": "https://example.com/2"})]
+
+    listmonk_newsletter.persist_campaign_state(
+        state=initial,
+        first_run=False,
+        all_entry_links=["https://example.com/1", "https://example.com/2"],
+        new_entries=entries,
+        github_checkpoint="2025-12-31T00:00:00Z",
+        readwise_checkpoint=None,
+        github_repo_checkpoints={
+            "https://github.com/iloveitaly/alpha": "2026-01-01T10:00:00Z"
+        },
+        state_path=state_path,
+    )
+    mid_state = load_state(state_path)
+    assert mid_state.github_repo_checkpoints == {
+        "https://github.com/iloveitaly/alpha": "2026-01-01T10:00:00Z"
+    }
+
+    # clearing checkpoints when backlog drains
+    listmonk_newsletter.persist_campaign_state(
+        state=mid_state,
+        first_run=False,
+        all_entry_links=["https://example.com/1", "https://example.com/2"],
+        new_entries=[],
+        github_checkpoint="2026-01-15T12:00:00Z",
+        readwise_checkpoint=None,
+        github_repo_checkpoints={},
+        state_path=state_path,
+    )
+    drained_state = load_state(state_path)
+    assert drained_state.last_github_checked == "2026-01-15T12:00:00Z"
+    assert drained_state.github_repo_checkpoints == {}
 
 
 def test_format_dry_run_summary(tmp_path: Path) -> None:
     readwise_checkpoint = Instant.parse_iso("2026-01-05T12:00:00Z").to_tz(SYSTEM_TZ)
     github_result = listmonk_newsletter.GitHubSummaryResult(
         html="<p>summary</p>",
-        checkpoint="2026-01-08T10:00:00Z",
+        checkpoint="2025-12-31T00:00:00Z",
+        repo_checkpoints={
+            "https://github.com/iloveitaly/repo-1": "2026-01-02T10:00:00Z",
+            "https://github.com/iloveitaly/repo-2": "2026-01-08T10:00:00Z",
+        },
         included_count=8,
         total_count=12,
     )
@@ -618,7 +739,7 @@ def test_format_dry_run_summary(tmp_path: Path) -> None:
 
     assert "Subject: Latest Post" in output
     assert (
-        "GitHub: 8 included (4 remaining), next checkpoint: 2026-01-08T10:00:00Z"
+        "GitHub: 8 included (4 remaining), floor checkpoint: 2025-12-31T00:00:00Z, repo checkpoints: 2"
         in output
     )
     assert (

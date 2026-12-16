@@ -34,7 +34,6 @@ from .state import (
 )
 from .subject_generation import build_subject_entry, generate_subject_line
 from .summarize_github import (
-    count_distinct_repos,
     fetch_github_activity,
     generate_summary_prompt,
     limit_github_activity,
@@ -62,6 +61,7 @@ TRACK_LINK_SUFFIX = "@TrackLink"
 class GitHubSummaryResult(BaseModel):
     html: str | None = None
     checkpoint: str | None = None
+    repo_checkpoints: dict[str, str] | None = None
     included_count: int = 0
     total_count: int = 0
 
@@ -209,23 +209,27 @@ def build_github_summary_html(
     )
 
     last_checked = read_last_github_checked(state, days)
-    activity = fetch_github_activity(username, last_checked)
+    activity = fetch_github_activity(
+        username, last_checked, state.github_repo_checkpoints
+    )
     now_checkpoint = Instant.now().to_tz(SYSTEM_TZ).format_iso()
 
     if not activity.releases and not activity.new_repos:
         log.info("github summary skipped", reason="no_activity")
-        return GitHubSummaryResult(checkpoint=now_checkpoint)
+        return GitHubSummaryResult(checkpoint=now_checkpoint, repo_checkpoints={})
 
-    total_repos = count_distinct_repos(activity)
-    limited_activity, watermark = limit_github_activity(activity, max_links)
-    included_repos = count_distinct_repos(limited_activity)
-    next_checkpoint = (
-        watermark.to_tz(SYSTEM_TZ).format_iso()
-        if watermark is not None
-        else now_checkpoint
-    )
+    limited = limit_github_activity(activity, max_links)
+    if limited.truncated:
+        next_checkpoint = last_checked
+        next_repo_checkpoints = {
+            **state.github_repo_checkpoints,
+            **limited.included_repo_checkpoints,
+        }
+    else:
+        next_checkpoint = now_checkpoint
+        next_repo_checkpoints = {}
 
-    prompt = generate_summary_prompt(limited_activity, username)
+    prompt = generate_summary_prompt(limited.activity, username)
     summary_markdown = summarize_with_gemini(prompt)
     summary_html = append_track_link_to_html(markdown(summary_markdown))
 
@@ -233,8 +237,9 @@ def build_github_summary_html(
     return GitHubSummaryResult(
         html=summary_html,
         checkpoint=next_checkpoint,
-        included_count=included_repos,
-        total_count=total_repos,
+        repo_checkpoints=next_repo_checkpoints,
+        included_count=limited.included_repos,
+        total_count=limited.total_repos,
     )
 
 
@@ -481,6 +486,7 @@ def persist_campaign_state(
     new_entries: list[feedparser.FeedParserDict],
     github_checkpoint: str | None,
     readwise_checkpoint: ZonedDateTime | None,
+    github_repo_checkpoints: dict[str, str] | None = None,
     state_path: Path = STATE_PATH,
 ) -> None:
     updated_links = (
@@ -488,9 +494,15 @@ def persist_campaign_state(
         if first_run
         else merge_processed_links(state.processed_links, new_entries)
     )
+    updated_repo_checkpoints = (
+        state.github_repo_checkpoints
+        if github_repo_checkpoints is None
+        else github_repo_checkpoints
+    )
     updated_state = NewsletterState(
         processed_links=updated_links,
         last_github_checked=github_checkpoint or state.last_github_checked,
+        github_repo_checkpoints=updated_repo_checkpoints,
         last_readwise_checked=(
             readwise_checkpoint.format_iso()
             if readwise_checkpoint
@@ -512,6 +524,13 @@ def format_dry_run_summary(
         else "unchanged"
     )
     github_checkpoint = github_result.checkpoint or "unchanged"
+    github_checkpoint_detail = (
+        f"floor checkpoint: {github_checkpoint},"
+        f" repo checkpoints: {len(github_result.repo_checkpoints)}"
+        if github_result.repo_checkpoints is not None
+        and len(github_result.repo_checkpoints) > 0
+        else f"next checkpoint: {github_checkpoint}"
+    )
 
     lines = [
         f"Subject: {subject_line}",
@@ -519,7 +538,7 @@ def format_dry_run_summary(
         (
             f"GitHub: {github_result.included_count} included"
             f" ({github_result.remaining_count} remaining),"
-            f" next checkpoint: {github_checkpoint}"
+            f" {github_checkpoint_detail}"
         ),
         (
             f"Readwise: {readwise_result.included_count} included"
@@ -623,6 +642,7 @@ def generate_campaign(
         new_entries=new_entries,
         github_checkpoint=github_result.checkpoint,
         readwise_checkpoint=readwise_result.checkpoint,
+        github_repo_checkpoints=github_result.repo_checkpoints,
     )
 
 

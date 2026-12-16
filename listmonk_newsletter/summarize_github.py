@@ -41,6 +41,7 @@ class GitHubReleasePayload(BaseModel):
     html_url: str
     body: str | None = None
     published_at: str | None = None
+    prerelease: bool = False
 
 
 class GitHubCommitItemPayload(BaseModel):
@@ -74,13 +75,20 @@ class GitHubActivity(BaseModel):
     new_repos: list[GitHubRepo] = Field(default_factory=list)
 
 
-class GitHubActivityEvent(BaseModel):
-    timestamp_iso: str
+class RepoActivityGroup(BaseModel):
     repo_url: str
-    item_kind: int
-    item_key: str
-    repo: GitHubRepo | None = None
-    release: GitHubRelease | None = None
+    earliest_timestamp: str
+    latest_timestamp: str
+    new_repo: GitHubRepo | None = None
+    releases: list[GitHubRelease] = Field(default_factory=list)
+
+
+class LimitedGitHubActivity(BaseModel):
+    activity: GitHubActivity
+    included_repo_checkpoints: dict[str, str] = Field(default_factory=dict)
+    truncated: bool = False
+    total_repos: int = 0
+    included_repos: int = 0
 
 
 _REPO_LIST_ADAPTER = TypeAdapter(list[GitHubRepoPayload])
@@ -185,6 +193,9 @@ def _fetch_repo_releases_since(
                 reached_cutoff = True
                 break
 
+            if release.prerelease:
+                continue
+
             recent.append(release)
 
         if reached_cutoff or len(page_releases) < REPOS_PER_PAGE:
@@ -195,8 +206,22 @@ def _fetch_repo_releases_since(
     return recent
 
 
+def _repo_cutoff(
+    repo_url: str,
+    default_cutoff: Instant,
+    repo_checkpoints: dict[str, Instant] | None,
+) -> Instant:
+    if repo_checkpoints is None or repo_url not in repo_checkpoints:
+        return default_cutoff
+
+    return max(default_cutoff, repo_checkpoints[repo_url])
+
+
 def fetch_releases(
-    username: str, last_checked: Instant, repos: list[GitHubRepoPayload]
+    username: str,
+    last_checked: Instant,
+    repos: list[GitHubRepoPayload],
+    repo_checkpoints: dict[str, Instant] | None = None,
 ) -> list[GitHubRelease]:
     """
     Fetch published releases created after last_checked across the user's repositories.
@@ -207,7 +232,8 @@ def fetch_releases(
 
     for repo in repos:
         repo_full_name = repo.full_name or f"{username}/{repo.name}"
-        repo_releases = _fetch_repo_releases_since(repo_full_name, last_checked)
+        cutoff = _repo_cutoff(repo.html_url, last_checked, repo_checkpoints)
+        repo_releases = _fetch_repo_releases_since(repo_full_name, cutoff)
 
         for release in repo_releases:
             assert release.published_at is not None
@@ -270,7 +296,10 @@ def fetch_contributed_repos(
 
 
 def fetch_cross_user_releases(
-    username: str, last_checked: Instant, repos: list[GitHubRepoPayload]
+    username: str,
+    last_checked: Instant,
+    repos: list[GitHubRepoPayload],
+    repo_checkpoints: dict[str, Instant] | None = None,
 ) -> list[GitHubRelease]:
     """
     Fetch releases from contributed repositories whose release body mentions the user.
@@ -281,7 +310,8 @@ def fetch_cross_user_releases(
     username_lower = username.lower()
 
     for repo in repos:
-        repo_releases = _fetch_repo_releases_since(repo.full_name, last_checked)
+        cutoff = _repo_cutoff(repo.html_url, last_checked, repo_checkpoints)
+        repo_releases = _fetch_repo_releases_since(repo.full_name, cutoff)
         owner_login = repo.owner.login if repo.owner else ""
 
         for release in repo_releases:
@@ -311,7 +341,9 @@ def fetch_cross_user_releases(
 
 
 def fetch_new_repos(
-    last_checked: Instant, repos: list[GitHubRepoPayload]
+    last_checked: Instant,
+    repos: list[GitHubRepoPayload],
+    repo_checkpoints: dict[str, Instant] | None = None,
 ) -> list[GitHubRepo]:
     log.info("fetching new repos")
     new_repos: list[GitHubRepo] = []
@@ -321,7 +353,8 @@ def fetch_new_repos(
             continue
 
         created_date = Instant.parse_iso(repo.created_at)
-        if created_date <= last_checked:
+        cutoff = _repo_cutoff(repo.html_url, last_checked, repo_checkpoints)
+        if created_date <= cutoff:
             continue
 
         new_repos.append(
@@ -337,22 +370,35 @@ def fetch_new_repos(
     return new_repos
 
 
-def fetch_github_activity(username: str, last_checked: str) -> GitHubActivity:
-    log.info("fetching github activity", username=username, last_checked=last_checked)
+def fetch_github_activity(
+    username: str,
+    last_checked: str,
+    repo_checkpoints: dict[str, str] | None = None,
+) -> GitHubActivity:
+    log.info(
+        "fetching github activity",
+        username=username,
+        last_checked=last_checked,
+        repo_checkpoint_count=len(repo_checkpoints or {}),
+    )
     last_checked_dt = Instant.parse_iso(last_checked)
+    parsed_checkpoints = {
+        url: Instant.parse_iso(timestamp)
+        for url, timestamp in (repo_checkpoints or {}).items()
+    }
 
     repos = fetch_all_repos(username)
-    user_releases = fetch_releases(username, last_checked_dt, repos)
+    user_releases = fetch_releases(username, last_checked_dt, repos, parsed_checkpoints)
 
     contributed_repos = fetch_contributed_repos(username, last_checked_dt)
     cross_user_releases = fetch_cross_user_releases(
-        username, last_checked_dt, contributed_repos
+        username, last_checked_dt, contributed_repos, parsed_checkpoints
     )
 
     all_releases = [*user_releases, *cross_user_releases]
     activity = GitHubActivity(
         releases=all_releases,
-        new_repos=fetch_new_repos(last_checked_dt, repos),
+        new_repos=fetch_new_repos(last_checked_dt, repos, parsed_checkpoints),
     )
 
     log.info(
@@ -361,100 +407,94 @@ def fetch_github_activity(username: str, last_checked: str) -> GitHubActivity:
     return activity
 
 
-def _collect_activity_events(activity: GitHubActivity) -> list[GitHubActivityEvent]:
-    events: list[GitHubActivityEvent] = [
-        GitHubActivityEvent(
-            timestamp_iso=repo.created_at,
-            repo_url=repo.url,
-            item_kind=0,
-            item_key=repo.name,
-            repo=repo,
-        )
-        for repo in activity.new_repos
-    ]
-    events.extend(
-        GitHubActivityEvent(
-            timestamp_iso=release.date,
-            repo_url=release.repo_url,
-            item_kind=1,
-            item_key=release.tag,
-            release=release,
-        )
-        for release in activity.releases
-    )
-    events.sort(
-        key=lambda event: (
-            Instant.parse_iso(event.timestamp_iso),
-            event.item_kind,
-            event.repo_url,
-            event.item_key,
-        )
-    )
-    return events
+def _group_activity_by_repo(activity: GitHubActivity) -> list[RepoActivityGroup]:
+    repos_by_url: dict[str, GitHubRepo] = {
+        repo.url: repo for repo in activity.new_repos
+    }
+    releases_by_url: dict[str, list[GitHubRelease]] = {}
+    for release in activity.releases:
+        releases_by_url.setdefault(release.repo_url, []).append(release)
 
+    all_repo_urls = sorted({*repos_by_url.keys(), *releases_by_url.keys()})
+    groups: list[RepoActivityGroup] = []
 
-def count_distinct_repos(activity: GitHubActivity) -> int:
-    return len(
-        {
-            *(repo.url for repo in activity.new_repos),
-            *(release.repo_url for release in activity.releases),
-        }
+    for repo_url in all_repo_urls:
+        new_repo = repos_by_url.get(repo_url)
+        repo_releases = sorted(
+            releases_by_url.get(repo_url, []),
+            key=lambda release: (Instant.parse_iso(release.date), release.tag),
+        )
+        timestamps = [
+            *([] if new_repo is None else [new_repo.created_at]),
+            *(release.date for release in repo_releases),
+        ]
+        earliest = min(timestamps, key=Instant.parse_iso)
+        latest = max(timestamps, key=Instant.parse_iso)
+
+        groups.append(
+            RepoActivityGroup(
+                repo_url=repo_url,
+                earliest_timestamp=earliest,
+                latest_timestamp=latest,
+                new_repo=new_repo,
+                releases=repo_releases,
+            )
+        )
+
+    groups.sort(
+        key=lambda group: (Instant.parse_iso(group.earliest_timestamp), group.repo_url)
     )
+    return groups
 
 
 def limit_github_activity(
     activity: GitHubActivity,
     max_links: int,
-) -> tuple[GitHubActivity, Instant | None]:
+) -> LimitedGitHubActivity:
     """
-    Cap GitHub activity to max_links distinct repositories oldest-first and return a watermark when truncated.
+    Cap GitHub activity to max_links distinct repositories oldest-first, including all pending releases for each selected repo.
     """
 
     assert max_links > 0
 
-    events = _collect_activity_events(activity)
-    if not events:
-        return activity, None
+    groups = _group_activity_by_repo(activity)
+    if not groups:
+        return LimitedGitHubActivity(activity=activity)
 
-    included_repo_urls: set[str] = set()
-    selected_repos: list[GitHubRepo] = []
-    selected_releases: list[GitHubRelease] = []
-    last_included_timestamp: Instant | None = None
-    truncated = False
-
-    for event in events:
-        if event.repo_url not in included_repo_urls:
-            if len(included_repo_urls) >= max_links:
-                truncated = True
-                break
-
-            included_repo_urls.add(event.repo_url)
-
-        if event.repo is not None:
-            selected_repos.append(event.repo)
-
-        if event.release is not None:
-            selected_releases.append(event.release)
-
-        last_included_timestamp = Instant.parse_iso(event.timestamp_iso)
-
+    selected_groups = groups[:max_links]
     limited = GitHubActivity(
-        releases=selected_releases,
-        new_repos=selected_repos,
+        releases=[release for group in selected_groups for release in group.releases],
+        new_repos=[
+            group.new_repo for group in selected_groups if group.new_repo is not None
+        ],
     )
+    truncated = len(groups) > max_links
     if not truncated:
-        return limited, None
+        return LimitedGitHubActivity(
+            activity=limited,
+            total_repos=len(groups),
+            included_repos=len(selected_groups),
+        )
 
-    assert last_included_timestamp is not None
-    total_repos = len({event.repo_url for event in events})
+    included_repo_checkpoints = {
+        group.repo_url: Instant.parse_iso(group.latest_timestamp)
+        .to_tz(SYSTEM_TZ)
+        .format_iso()
+        for group in selected_groups
+    }
     log.info(
         "github activity limited",
-        total_repos=total_repos,
-        included_repos=len(included_repo_urls),
+        total_repos=len(groups),
+        included_repos=len(selected_groups),
         max_links=max_links,
-        watermark=last_included_timestamp.format_iso(),
     )
-    return limited, last_included_timestamp
+    return LimitedGitHubActivity(
+        activity=limited,
+        included_repo_checkpoints=included_repo_checkpoints,
+        truncated=True,
+        total_repos=len(groups),
+        included_repos=len(selected_groups),
+    )
 
 
 def filter_releases_for_new_repos(activity: GitHubActivity) -> GitHubActivity:
