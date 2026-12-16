@@ -71,3 +71,7 @@ jobs:
         with:
           platforms: "linux/amd64,linux/arm64"
           push: true
+          env: |
+            MISE_LOCKED=true
+            MISE_GITHUB_ATTESTATIONS=false
+            MISE_PROVENANCE_API_FAILURES_FATAL=false
