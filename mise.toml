@@ -10,6 +10,11 @@ gitleaks = "latest"
 
 [settings]
 python.uv_venv_auto = "create|source"
+# railpack docker builds run mise install without a github token; mise.lock sha256 checksums still verify downloads
+github_attestations = false
+aqua.github_attestations = false
+github.github_attestations = false
+provenance_api_failures_fatal = false
 # Linux and macOS only; generated projects do not target Windows.
 lockfile_platforms = [
   "linux-x64",
