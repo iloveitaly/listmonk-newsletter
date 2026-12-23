@@ -197,7 +197,15 @@ def test_render_email_content() -> None:
             updated_at="2026-01-01T00:00:00Z",
             notes="Worth reading.",
             summary="Summary text.",
-        )
+        ),
+        ReadwiseArticle(
+            id="no-url",
+            url=None,
+            title="Forwarded Essay",
+            reading_progress=1.0,
+            updated_at="2026-01-02T00:00:00Z",
+            notes="Great insight.",
+        ),
     ]
 
     html = listmonk_newsletter.render_email_content(
@@ -208,6 +216,9 @@ def test_render_email_content() -> None:
 
     assert "Test Post" in html
     assert "Great Read" in html
+    assert ": Worth reading." in html
+    assert "Forwarded Essay</strong>: Great insight." in html
+    assert "mailto:" not in html
     assert "Shipped v1.0" in html
     assert "Unsubscribe" in html
     assert "Unsubcribe" not in html
@@ -325,11 +336,38 @@ def test_parse_readwise_article() -> None:
     )
     parsed = parse_readwise_article(doc_without_source, "public", cutoff)
     assert parsed is not None
-    assert parsed.url == "https://read.readwise.io/read/doc-1"
+    assert parsed.url is None
     assert (
         parsed.tagged_at
         == Instant.parse_iso("2026-01-12T00:00:00Z").to_tz(SYSTEM_TZ).format_iso()
     )
+
+    doc_forwarded_email = ReadwiseDocumentPayload(
+        id="doc-email",
+        url="https://read.readwise.io/new/read/doc-email",
+        source_url="mailto:reader-forwarded-email/abc123",
+        title="Forwarded Newsletter",
+        reading_progress=1.0,
+        updated_at="2026-01-12T00:00:00Z",
+        notes="Thoughtful essay",
+        tags={"public": ReadwiseTagPayload(created=after_ms)},
+    )
+    parsed_email = parse_readwise_article(doc_forwarded_email, "public", cutoff)
+    assert parsed_email is not None
+    assert parsed_email.url is None
+
+    doc_public_source = ReadwiseDocumentPayload(
+        id="doc-web",
+        url="https://read.readwise.io/new/read/doc-web",
+        source_url="https://example.com/public-post",
+        title="Web Post",
+        reading_progress=1.0,
+        updated_at="2026-01-12T00:00:00Z",
+        tags={"public": ReadwiseTagPayload(created=after_ms)},
+    )
+    parsed_web = parse_readwise_article(doc_public_source, "public", cutoff)
+    assert parsed_web is not None
+    assert parsed_web.url == "https://example.com/public-post"
 
     exact_ms = int(cutoff.to_instant().timestamp(unit="millisecond"))
     doc_at_cutoff = ReadwiseDocumentPayload(

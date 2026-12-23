@@ -51,7 +51,7 @@ class ReadwiseListResponse(BaseModel):
 
 class ReadwiseArticle(BaseModel):
     id: str
-    url: str
+    url: str | None = None
     title: str
     author: str | None = None
     word_count: int | None = None
@@ -60,6 +60,25 @@ class ReadwiseArticle(BaseModel):
     tagged_at: str | None = None
     notes: str | None = None
     summary: str | None = None
+
+
+def resolve_public_article_url(doc: ReadwiseDocumentPayload) -> str | None:
+    """
+    Return a publicly linkable HTTP(S) URL for a Readwise document, or None for
+    forwarded emails (`mailto:reader-forwarded-email/...`) and private Readwise links.
+    """
+
+    for candidate in (doc.source_url, doc.url):
+        if candidate is None:
+            continue
+        cleaned = candidate.strip()
+        if not cleaned.startswith(("http://", "https://")):
+            continue
+        if cleaned.startswith(("https://read.readwise.io/", "http://read.readwise.io/")):
+            continue
+        return cleaned
+
+    return None
 
 
 def should_retry_readwise_error(exc: BaseException) -> bool:
@@ -157,8 +176,7 @@ def parse_readwise_article(
 
     return ReadwiseArticle(
         id=doc.id,
-        # uploaded PDFs and emailed newsletters may omit source_url
-        url=doc.source_url or doc.url,
+        url=resolve_public_article_url(doc),
         title=doc.title,
         author=doc.author,
         word_count=doc.word_count,
