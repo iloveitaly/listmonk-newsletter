@@ -74,7 +74,9 @@ def resolve_public_article_url(doc: ReadwiseDocumentPayload) -> str | None:
         cleaned = candidate.strip()
         if not cleaned.startswith(("http://", "https://")):
             continue
-        if cleaned.startswith(("https://read.readwise.io/", "http://read.readwise.io/")):
+        if cleaned.startswith(
+            ("https://read.readwise.io/", "http://read.readwise.io/")
+        ):
             continue
         return cleaned
 
