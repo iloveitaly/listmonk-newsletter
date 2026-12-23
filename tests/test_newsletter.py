@@ -820,3 +820,35 @@ def test_format_dry_run_summary(tmp_path: Path) -> None:
     assert (
         "Readwise: 0 included (0 remaining), next checkpoint: unchanged" in empty_output
     )
+
+
+def test_listmonk_messenger_config_and_campaign_payload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("LISTMONK_MESSENGER", raising=False)
+    assert listmonk_newsletter.get_listmonk_messenger() == "email"
+
+    monkeypatch.setenv("LISTMONK_MESSENGER", "email-mikebianco")
+    monkeypatch.setenv("LISTMONK_URL", "https://listmonk.example")
+    monkeypatch.setenv("LISTMONK_USERNAME", "api-user")
+    monkeypatch.setenv("LISTMONK_API_TOKEN", "api-token")
+    monkeypatch.setenv("LISTMONK_SEND_AT", "")
+    monkeypatch.setenv("LISTMONK_TEMPLATE", "4")
+    assert listmonk_newsletter.get_listmonk_messenger() == "email-mikebianco"
+
+    captured: dict[str, object] = {}
+
+    def _fake_post(url: str, **kwargs: object) -> httpx.Response:
+        captured["url"] = url
+        captured["json"] = kwargs.get("json")
+        request = httpx.Request("POST", url)
+        return httpx.Response(200, json={"data": {"id": 42}}, request=request)
+
+    monkeypatch.setattr(listmonk_newsletter.httpx, "post", _fake_post)
+
+    campaign_id = listmonk_newsletter.create_campaign("Test Title", "<p>Hello</p>")
+    assert campaign_id == 42
+    assert captured["url"] == "https://listmonk.example/api/campaigns"
+    payload = captured["json"]
+    assert isinstance(payload, dict)
+    assert payload.get("messenger") == "email-mikebianco"

@@ -55,6 +55,7 @@ DEFAULT_SUMMARY_DAYS = 30
 DEFAULT_READWISE_MAX_LINKS = 5
 DEFAULT_GITHUB_MAX_LINKS = 8
 DEFAULT_LISTMONK_LIST_IDS = "1"
+DEFAULT_LISTMONK_MESSENGER = "email"
 TRACK_LINK_SUFFIX = "@TrackLink"
 
 
@@ -96,6 +97,10 @@ def get_listmonk_list_ids() -> list[int]:
     )
     assert isinstance(list_ids, list)
     return list_ids
+
+
+def get_listmonk_messenger() -> str:
+    return config("LISTMONK_MESSENGER", cast=str, default=DEFAULT_LISTMONK_MESSENGER)
 
 
 def get_listmonk_request_headers() -> dict[str, str]:
@@ -370,7 +375,7 @@ def create_campaign(title: str, body: str) -> int:
         "send_at": send_at,
         "altbody": html2text.html2text(body),
         "template_id": listmonk_template,
-        "messenger": "email",
+        "messenger": get_listmonk_messenger(),
         "type": "regular",
         "tags": ["listmonk-newsletter"],
         "archive": True,
