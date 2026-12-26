@@ -42,7 +42,7 @@ listmonk-newsletter = "listmonk_newsletter:cli"
 
 [build-system]
 # Upper bound tracks the next uv minor. Bump it when a new minor is released.
-requires = ["uv_build>=0.13.15,<0.14"]
+requires = ["uv_build>=0.13.15,<0.15"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
